@@ -1,0 +1,15 @@
+# Ignore the bot's environment file and systemd service file
+.env
+dsc-bot.service
+
+# Python caches and compiled files
+__pycache__/
+*.pyc
+
+# Virtual environments
+venv/
+.venv/
+
+# Logs and OS files
+*.log
+.DS_Store

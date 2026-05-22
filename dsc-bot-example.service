@@ -1,0 +1,36 @@
+[Unit]
+Description=Servizio Bot Discord Python
+After=network.target
+
+[Service]
+# Chi deve eseguire il bot (raccomandato: non root)
+User=YOURUSER
+# Gruppo (spesso lo stesso dell'utente)
+Group=YOURGROUP
+
+# Directory di lavoro del bot
+WorkingDirectory=YOURBOTDIR
+
+# Comando di Esecuzione
+# Se usi un ambiente virtuale (consigliato):
+#ExecStart=/home/<<< TUO UTENTE LINUX >>>/discord-bot/venv/bin/python3 bot.py
+
+# Se NON usi un ambiente virtuale:
+ExecStart=/usr/bin/python3 -u YOURBOTPATH.py
+
+# Opzioni di riavvio in caso di errore
+Restart=always
+RestartSec=5
+
+# StandardOutput e StandardError reindirizzano i log a journalctl (ottimo per la gestione)
+StandardOutput=journal
+StandardError=journal
+
+# 1. Invia SIGINT (come Ctrl+C) invece di SIGTERM
+KillSignal=SIGINT
+
+# 2. Se non si chiude, attendi al massimo 10 secondi prima di killarlo
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target
