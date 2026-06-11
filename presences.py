@@ -7,6 +7,7 @@ import asyncio
 from aiohttp.resolver import ThreadedResolver
 
 import events
+import bot_config
 
 ORG_TAG = os.getenv('ORG_TAG', 'DSC')
 CHECK_INTERVAL = int(os.getenv('EVENT_CHECK_INTERVAL', 60))
@@ -80,6 +81,12 @@ class PresenceMonitor:
         
         # 2. Check presence for each active event
         if events_list:
+            # Fetch configured voice channels for presence monitoring
+            # [] = no config saved → monitor all voice channels
+            # None = API unreachable → fallback: monitor all voice channels
+            # ["123","456"] = specific channels configured → monitor only those
+            configured_voice_channels = await bot_config.get_presence_voice_channels(PORTAL_HOST, PORTAL_PORT, self.register_secret)
+
             for event in events_list:
                 event_id = event['id']
                 participants = event.get('participants', []) # List of discord_ids (strings)
@@ -96,7 +103,11 @@ class PresenceMonitor:
                             member_id = int(member_id_str)
                             member = guild.get_member(member_id)
                             if member and member.voice and member.voice.channel:
-                                present_users.append(member_id_str)
+                                # If specific channels are configured (non-empty list), only count presence in those channels
+                                # If no config or API unreachable (None or empty list), count presence in any voice channel
+                                channel_id_str = str(member.voice.channel.id)
+                                if not configured_voice_channels or channel_id_str in configured_voice_channels:
+                                    present_users.append(member_id_str)
                         except Exception:
                             continue
                 
