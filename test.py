@@ -1,6 +1,10 @@
+import logging
+
 import discord
+
 import events
-import os
+import api_client
+import bot_config
 
 
 def _escape_md(text: object) -> str:
@@ -9,15 +13,71 @@ def _escape_md(text: object) -> str:
     return discord.utils.escape_markdown(str(text), as_needed=True)
 
 
-def _fmt_list(items) -> str:
-    if not items:
-        return 'Nessuno'
-    safe_items = [_escape_md(x) for x in items if x is not None]
-    return '\n'.join(safe_items) if safe_items else 'Nessuno'
-
-async def handle_test_commands(message, client):
+async def handle_test_commands(message, client, portal_host, portal_port, register_secret):
     content = message.content.strip()
-    
+
+    # --- !myroles : mostra i ruoli dell'utente nel server ---
+    if content.lower().startswith('!myroles'):
+        if message.guild is None:
+            try:
+                await message.reply("Sei in DM — nessun ruolo disponibile qui.")
+            except Exception:
+                pass
+            return
+
+        gm = message.guild.get_member(message.author.id)
+        if gm is None:
+            try:
+                gm = await message.guild.fetch_member(message.author.id)
+            except Exception:
+                gm = None
+
+        if not gm:
+            try:
+                await message.reply("Non sono riuscito a recuperare i tuoi ruoli (problema di cache/permessi).")
+            except Exception:
+                pass
+            return
+
+        role_names = [r.name for r in gm.roles if r.name != '@everyone']
+        if not role_names:
+            msg = "Non hai ruoli personalizzati"
+        else:
+            msg = "I tuoi ruoli: " + ", ".join(role_names)
+        try:
+            await message.reply(msg)
+        except Exception:
+            pass
+        return
+
+    # --- !testconnection / /testconnection : verifica connessione al database via sito ---
+    if content.lower().startswith('!testconnection') or content.lower().startswith('/testconnection'):
+        try:
+            await message.reply("🔄 Test connessione in corso...")
+
+            data = await api_client.api_post(
+                portal_host, portal_port, '/api/bot/test',
+                payload={}, secret=register_secret, org_tag=bot_config.get_org_tag(),
+                timeout_total=10, timeout_connect=5, timeout_read=5,
+            )
+
+            if data and data.get('status') == 'ok' and 'http_status' not in data:
+                db_status = data.get('database', 'N/A')
+                user_count = data.get('user_count', 'N/A')
+                msg = f"✅ Connessione OK!\n📊 Database: {db_status}\n👥 Utenti registrati: {user_count}"
+            else:
+                msg = f"⚠️ Connessione parziale: {data.get('message', 'Errore sconosciuto') if data else 'Nessuna risposta dal sito'}"
+
+            await message.reply(msg)
+        except Exception as e:
+            logging.error(f"Errore test connessione: {e}")
+            try:
+                await message.reply(f"❌ Errore: {e}")
+            except Exception:
+                pass
+        return
+
+    # --- !partecipa / !declina / !annulla / !forse : admin test commands for event signups ---
     if content.lower().startswith('!partecipa ') or content.lower().startswith('!declina ') or content.lower().startswith('!annulla ') or content.lower().startswith('!forse '):
         # Check permissions
         if not message.guild:
@@ -78,125 +138,21 @@ async def handle_test_commands(message, client):
         res = await events.send_signup_to_site(target_user.id, event_message.id, status, user_data, force_expired=True)
         
         if res and res.get('status') == 'ok':
-            # Update Embed (Logic aligned with events.py)
             if not event_message.embeds:
                 await message.reply("Errore: il messaggio evento non contiene embed.")
                 return
 
-            embed = event_message.embeds[0]
             trace = f"testcmd:{message.id}:{event_message.id}:{target_user.id}:{status}"
-            
-            # Keep image as embed image (big, below fields) and avoid duplicates
-            image_filename = events._find_image_attachment_filename(event_message, embed)
-            if image_filename:
-                embed.set_image(url=f"attachment://{image_filename}")
-                embed.set_thumbnail(url=None)
-            else:
-                if embed.thumbnail and getattr(embed.thumbnail, 'url', None):
-                    embed.set_image(url=None)
-            
-            accepted_list = res.get('accepted', [])
-            maybe_list = res.get('maybe', [])
-            declined_list = res.get('declined', [])
-            
-            new_fields = []
-            is_squad_section = False
-            
-            for f in embed.fields:
-                name_lower = f.name.lower()
-                if "partecipano" in name_lower or "forse" in name_lower or "declinano" in name_lower:
-                    is_squad_section = False
-                    continue
-                if "assegnazioni" in name_lower:
-                    is_squad_section = False
-                    continue
-                if "squadre" in name_lower:
-                    is_squad_section = True
-                    continue
-                
-                # Check for squad fields (icon indicator)
-                if f.name.startswith("🛡️"):
-                    continue
-                
-                # Check for layout spacers
-                if f.name == "\u200b":
-                    continue
-                
-                if is_squad_section:
-                    continue
-                    
-                new_fields.append(f)
-            
-            embed.clear_fields()
-            for f in new_fields:
-                embed.add_field(name=f.name, value=f.value, inline=f.inline)
-            
-            if res.get('allow_join', True):
-                acc_chunks = events._chunk_list(accepted_list)
-                for i, chunk in enumerate(acc_chunks):
-                    title = f"✅ Partecipano ({len(accepted_list)})" if i == 0 else "✅ Partecipano (cont.)"
-                    embed.add_field(name=title, value=chunk, inline=True)
 
-            if res.get('allow_maybe'):
-                maybe_chunks = events._chunk_list(maybe_list)
-                for i, chunk in enumerate(maybe_chunks):
-                    title = f"❓ Forse ({len(maybe_list)})" if i == 0 else "❓ Forse (cont.)"
-                    embed.add_field(name=title, value=chunk, inline=True)
+            embed = events._rebuild_event_embed(event_message, res, trace=trace)
+            if embed is None:
+                await message.reply("Errore: il messaggio evento non contiene embed.")
+                return
 
-            if res.get('allow_decline', True):
-                dec_chunks = events._chunk_list(declined_list)
-                for i, chunk in enumerate(dec_chunks):
-                    title = f"❌ Declinano ({len(declined_list)})" if i == 0 else "❌ Declinano (cont.)"
-                    embed.add_field(name=title, value=chunk, inline=True)
-            
-            if 'squads' in res and res['squads']:
-                embed.add_field(name="\u200b", value="\u200b", inline=True)
-                squads_list = list(res['squads'] or [])
-                for idx, sq in enumerate(squads_list):
-                    lines = []
-                    # Sort members: Leader first
-                    sorted_members = sorted(sq['members'], key=lambda x: bool(x.get('is_leader')), reverse=True)
-                    for m in sorted_members:
-                        icon = "👑 " if m.get('is_leader') else "• "
-                        name = _escape_md(m.get('name'))
-                        set_label = _escape_md(m.get('set_name')) if m.get('set_name') else ''
-                        if set_label:
-                            lines.append(f"{icon}{name} ({set_label})")
-                        else:
-                            lines.append(f"{icon}{name}")
-                    val = '\n'.join(lines) if lines else "Nessun membro"
-                    s_name = _escape_md(sq.get('name'))
-                    embed.add_field(name=f"🛡️ **{s_name}**", value=val, inline=True)
-                    # Force a 2-column layout by filling the 3rd slot with an invisible spacer.
-                    if (idx % 2) == 1:
-                        embed.add_field(name="\u200b", value="\u200b", inline=True)
-
-            if 'assignments' in res and res['assignments']:
-                assign_lines = []
-                for a in res['assignments']:
-                    # Handle both old keys (just in case) and new keys
-                    u_name = _escape_md(a.get('user_name', a.get('user', 'Unknown')))
-                    v_name = _escape_md(a.get('vehicle_name', a.get('vehicle', 'Unknown')))
-                    l_name = _escape_md(a.get('location_name', 'Unknown'))
-                    assign_lines.append(f"**{u_name}**: {v_name} @ {l_name}")
-                embed.add_field(name="🚀 Assegnazioni", value='\n'.join(assign_lines), inline=False)
-            
-            attachments_to_keep = list(getattr(event_message, 'attachments', []) or [])
-            if attachments_to_keep:
-                await events._safe_message_edit(
-                    event_message,
-                    embed=embed,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                    attachments=attachments_to_keep,
-                    _trace=trace,
-                )
-            else:
-                await events._safe_message_edit(
-                    event_message,
-                    embed=embed,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                    _trace=trace,
-                )
+            try:
+                await events._apply_event_embed_edit(event_message, embed, trace=trace)
+            except Exception as e:
+                logging.error(f"Failed to edit event message in test command: {e}")
         else:
             error_msg = res.get('message', 'Errore sconosciuto') if res else "Errore di comunicazione con il sito."
             await message.reply(f"Errore: {error_msg}")

@@ -7,16 +7,17 @@ from datetime import datetime, timezone, timedelta
 import traceback
 import os
 import logging
-import aiohttp
-from aiohttp.resolver import ThreadedResolver
 import io
 from urllib.parse import quote
 from urllib.parse import urlparse
 import asyncio
 
-ORG_TAG = os.getenv('ORG_TAG', 'DSC')
+import api_client
+import bot_config
+
 PORTAL_HOST = os.getenv('PORTAL_HOST', '127.0.0.1')
 PORTAL_PORT = int(os.getenv('PORTAL_PORT', '81'))
+_REGISTER_SECRET = os.getenv('REGISTER_SECRET', '')
 
 bot_instance = None
 cached_event_channels = []
@@ -240,12 +241,6 @@ def _escape_md(text: object) -> str:
     return discord.utils.escape_markdown(str(text), as_needed=True)
 
 
-def _fmt_list(items) -> str:
-    if not items:
-        return 'Nessuno'
-    safe_items = [_escape_md(x) for x in items if x is not None]
-    return '\n'.join(safe_items) if safe_items else 'Nessuno'
-
 def _chunk_list(items, max_len=1024) -> list[str]:
     """Chunks a list of strings into multiple strings, each <= max_len. Applies markdown escaping."""
     if not items:
@@ -314,9 +309,6 @@ def generate_google_calendar_link(name, start_dt, end_dt, description, location)
     return link
 
 async def send_signup_to_site(discord_id, message_id, status, user_data=None, force_expired=False):
-    register_secret = os.getenv('REGISTER_SECRET', '')
-    url = f"http://{PORTAL_HOST}:{PORTAL_PORT}/api/bot/event-signup"
-    
     payload = {
         'discord_id': discord_id,
         'message_id': str(message_id),
@@ -325,28 +317,151 @@ async def send_signup_to_site(discord_id, message_id, status, user_data=None, fo
     }
     if user_data:
         payload['user_data'] = user_data
-    
-    headers = {
-        'User-Agent': ORG_TAG + '-Discord-Bot/1.0',
-        'Accept': 'application/json'
-    }
-    if register_secret:
-        headers['X-BOT-SECRET'] = register_secret
 
-    try:
-        timeout = aiohttp.ClientTimeout(total=10)
-        connector = aiohttp.TCPConnector(resolver=ThreadedResolver())
-        async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
-            async with session.post(url, json=payload, headers=headers) as resp:
-                if resp.status == 200:
-                    return await resp.json()
-                else:
-                    text = await resp.text()
-                    logging.error(f"Error from site: {resp.status} {text}")
-                    return None
-    except Exception as e:
-        logging.error(f"Exception sending signup: {e}")
+    data = await api_client.api_post(
+        PORTAL_HOST, PORTAL_PORT, '/api/bot/event-signup',
+        payload=payload, secret=_REGISTER_SECRET, org_tag=bot_config.get_org_tag(),
+        timeout_total=10,
+    )
+    if data is None:
+        logging.error("Exception sending signup: network/timeout error")
+    return data
+
+
+def _rebuild_event_embed(msg: discord.Message, res: dict, *, trace: str = '') -> discord.Embed | None:
+    """Rebuild the event embed fields from a signup/refresh API response.
+
+    Shared by EventView.handle_click, update_event_message_internal, and test.py commands.
+    Returns the modified embed, or None if the message has no embeds.
+    """
+    if not msg.embeds:
         return None
+
+    embed = msg.embeds[0]
+
+    # Keep image as embed image (big, below fields) and avoid duplicates.
+    image_filename = _find_image_attachment_filename(msg, embed)
+    if image_filename:
+        embed.set_image(url=f"attachment://{image_filename}")
+        embed.set_thumbnail(url=None)
+    else:
+        if embed.thumbnail and getattr(embed.thumbnail, 'url', None):
+            embed.set_image(url=None)
+
+    accepted_list = res.get('accepted', [])
+    maybe_list = res.get('maybe', [])
+    declined_list = res.get('declined', [])
+
+    # Filter out dynamic fields, keep static ones (useful_vehicles etc.)
+    new_fields = []
+    is_squad_section = False
+
+    for f in embed.fields:
+        name_lower = f.name.lower()
+
+        if "partecipano" in name_lower or "forse" in name_lower or "declinano" in name_lower:
+            is_squad_section = False
+            continue
+        if "assegnazioni" in name_lower:
+            is_squad_section = False
+            continue
+        if "squadre" in name_lower:
+            is_squad_section = True
+            continue
+        if "veicoli richiesti" in name_lower:
+            continue
+
+        if f.name.startswith("🛡️"):
+            continue
+        if f.name == "\u200b":
+            continue
+        if is_squad_section:
+            continue
+
+        new_fields.append(f)
+
+    embed.clear_fields()
+    for f in new_fields:
+        embed.add_field(name=f.name, value=f.value, inline=f.inline)
+
+    useful_vehicles = res.get('useful_vehicles')
+    if useful_vehicles:
+        embed.add_field(name="🚜 Veicoli Richiesti", value=_escape_md(useful_vehicles), inline=False)
+
+    if res.get('allow_join', True):
+        acc_chunks = _chunk_list(accepted_list)
+        for i, chunk in enumerate(acc_chunks):
+            t_name = f"✅ Partecipano ({len(accepted_list)})" if i == 0 else "✅ (cont.)"
+            embed.add_field(name=t_name, value=chunk, inline=True)
+
+    if res.get('allow_maybe'):
+        maybe_chunks = _chunk_list(maybe_list)
+        for i, chunk in enumerate(maybe_chunks):
+            t_name = f"🤔 Forse ({len(maybe_list)})" if i == 0 else "🤔 (cont.)"
+            embed.add_field(name=t_name, value=chunk, inline=True)
+
+    if res.get('allow_decline', True):
+        dec_chunks = _chunk_list(declined_list)
+        for i, chunk in enumerate(dec_chunks):
+            t_name = f"❌ Declinano ({len(declined_list)})" if i == 0 else "❌ (cont.)"
+            embed.add_field(name=t_name, value=chunk, inline=True)
+
+    squads = res.get('squads')
+    if squads:
+        embed.add_field(name="\u200b", value="\u200b", inline=True)
+        squads_list = list(squads or [])
+        for idx, sq in enumerate(squads_list):
+            lines = []
+            sorted_members = sorted(sq['members'], key=lambda x: bool(x.get('is_leader')), reverse=True)
+            for m in sorted_members:
+                icon = "👑 " if m.get('is_leader') else "• "
+                name = _display_user_from_dict(m, name_key='name')
+                set_label = str((m.get('set_name') or '')).strip()
+                if set_label:
+                    lines.append(f"{icon}{name} ({_escape_md(set_label)})")
+                else:
+                    lines.append(f"{icon}{name}")
+            val = '\n'.join(lines) if lines else "Nessun membro"
+            s_name = _escape_md(sq.get('name'))
+            embed.add_field(name=f"🛡️ **{s_name}**", value=val, inline=True)
+            if (idx % 2) == 1:
+                embed.add_field(name="\u200b", value="\u200b", inline=True)
+
+    assignments = res.get('assignments')
+    if assignments:
+        assign_lines = []
+        for a in assignments:
+            if isinstance(a, dict):
+                u = _display_user_from_dict(a, name_key='user_name')
+            else:
+                u = _escape_md('Unknown')
+            v = _escape_md(a.get('vehicle_name', a.get('vehicle', 'Unknown')))
+            l = _escape_md(a.get('location_name', a.get('location', 'Unknown')))
+            assign_lines.append(f"**{u}**: {v} @ {l}")
+        embed.add_field(name="🚀 Assegnazioni", value='\n'.join(assign_lines), inline=False)
+
+    return embed
+
+
+async def _apply_event_embed_edit(msg: discord.Message, embed: discord.Embed, *, trace: str = ''):
+    """Apply the rebuilt embed to the message, preserving existing attachments."""
+    attachments_to_keep = list(getattr(msg, 'attachments', []) or [])
+    if attachments_to_keep:
+        await _safe_message_edit(
+            msg,
+            embed=embed,
+            allowed_mentions=discord.AllowedMentions.none(),
+            attachments=attachments_to_keep,
+            _trace=trace,
+        )
+    else:
+        await _safe_message_edit(
+            msg,
+            embed=embed,
+            allowed_mentions=discord.AllowedMentions.none(),
+            _trace=trace,
+        )
+
 
 class EventView(View):
     def __init__(self, allow_join=True, allow_maybe=False, allow_decline=True, allow_remove=True):
@@ -423,127 +538,14 @@ class EventView(View):
         res = await send_signup_to_site(interaction.user.id, msg.id, status, user_data)
         
         if res and res.get('status') == 'ok':
-            embed = msg.embeds[0]
-            
-            # Keep image as embed image (big, below fields) and avoid duplicates.
-            image_filename = _find_image_attachment_filename(msg, embed)
-            if image_filename:
-                embed.set_image(url=f"attachment://{image_filename}")
-                embed.set_thumbnail(url=None)
-            else:
-                # Fallback: if some older messages used thumbnail only, keep it but clear image.
-                if embed.thumbnail and getattr(embed.thumbnail, 'url', None):
-                    embed.set_image(url=None)
-            
-            accepted_list = res.get('accepted', [])
-            maybe_list = res.get('maybe', [])
-            declined_list = res.get('declined', [])
-            
-            new_fields = []
-            is_squad_section = False
-
-            for f in embed.fields:
-                name_lower = f.name.lower()
-                    
-                if "partecipano" in name_lower or "forse" in name_lower or "declinano" in name_lower:
-                    is_squad_section = False
-                    continue
-                if "assegnazioni" in name_lower:
-                    is_squad_section = False
-                    continue
-                if "squadre" in name_lower:
-                    is_squad_section = True
-                    continue
-                
-                # Check for squad fields (icon indicator)
-                if f.name.startswith("🛡️"):
-                    continue
-                
-                # Check for layout spacers
-                if f.name == "\u200b":
-                    continue
-                
-                if is_squad_section:
-                    continue
-                    
-                new_fields.append(f)
-            
-            embed.clear_fields()
-            for f in new_fields:
-                embed.add_field(name=f.name, value=f.value, inline=f.inline)
-
-            if res.get('allow_join', True):
-                acc_chunks = _chunk_list(accepted_list)
-                for i, chunk in enumerate(acc_chunks):
-                    t_name = f"✅ Partecipano ({len(accepted_list)})" if i == 0 else "✅ (cont.)"
-                    embed.add_field(name=t_name, value=chunk, inline=True)
-
-            if res.get('allow_maybe'):
-                maybe_list = res.get('maybe', [])
-                maybe_chunks = _chunk_list(maybe_list)
-                for i, chunk in enumerate(maybe_chunks):
-                    t_name = f"🤔 Forse ({len(maybe_list)})" if i == 0 else "🤔 (cont.)"
-                    embed.add_field(name=t_name, value=chunk, inline=True)
-
-            if res.get('allow_decline', True):
-                dec_chunks = _chunk_list(declined_list)
-                for i, chunk in enumerate(dec_chunks):
-                    t_name = f"❌ Declinano ({len(declined_list)})" if i == 0 else "❌ (cont.)"
-                    embed.add_field(name=t_name, value=chunk, inline=True)
-
-            if 'squads' in res and res['squads']:
-                embed.add_field(name="\u200b", value="\u200b", inline=True)
-                squads_list = list(res['squads'] or [])
-                for idx, sq in enumerate(squads_list):
-                    lines = []
-                    # Sort members: Leader first
-                    sorted_members = sorted(sq['members'], key=lambda x: bool(x.get('is_leader')), reverse=True)
-                    for m in sorted_members:
-                        icon = "👑 " if m.get('is_leader') else "• "
-                        name = _display_user_from_dict(m, name_key='name')
-                        set_label = str((m.get('set_name') or '')).strip()
-                        if set_label:
-                            lines.append(f"{icon}{name} ({_escape_md(set_label)})")
-                        else:
-                            lines.append(f"{icon}{name}")
-                    val = '\n'.join(lines) if lines else "Nessun membro"
-                    s_name = _escape_md(sq.get('name'))
-                    embed.add_field(name=f"🛡️ **{s_name}**", value=val, inline=True)
-                    # Force a 2-column layout by filling the 3rd slot with an invisible spacer.
-                    if (idx % 2) == 1:
-                        embed.add_field(name="\u200b", value="\u200b", inline=True)
-
-            if 'assignments' in res and res['assignments']:
-                assign_lines = []
-                for a in res['assignments']:
-                    u = _display_user_from_dict(a, name_key='user_name')
-                    v = _escape_md(a.get('vehicle_name'))
-                    l = _escape_md(a.get('location_name'))
-                    assign_lines.append(f"**{u}**: {v} @ {l}")
-                embed.add_field(name="🚀 Assegnazioni", value='\n'.join(assign_lines), inline=False)
-            
             try:
-                # Keep existing attachments explicitly to avoid Discord toggling
-                # between "embed uses attachment" and "show attachment preview".
-                attachments_to_keep = list(getattr(msg, 'attachments', []) or [])
-                if attachments_to_keep:
-                    await _safe_message_edit(
-                        msg,
-                        embed=embed,
-                        allowed_mentions=discord.AllowedMentions.none(),
-                        attachments=attachments_to_keep,
-                        _trace=trace,
-                    )
-                else:
-                    await _safe_message_edit(
-                        msg,
-                        embed=embed,
-                        allowed_mentions=discord.AllowedMentions.none(),
-                        _trace=trace,
-                    )
+                embed = _rebuild_event_embed(msg, res, trace=trace)
+                if embed is None:
+                    await interaction.followup.send("Errore: il messaggio evento non contiene embed.", ephemeral=True)
+                    return
+                await _apply_event_embed_edit(msg, embed, trace=trace)
             except Exception as e:
                 logging.error(f"Failed to edit event message after signup (message_id={msg.id}): {e}")
-                # Keep it silent for users; the roster will be updated by the next successful edit.
         else:
             error_msg = res.get('message', 'Errore sconosciuto') if res else "Errore di comunicazione con il sito."
             await interaction.followup.send(f"Errore durante la registrazione: {error_msg}", ephemeral=True)
@@ -551,37 +553,22 @@ class EventView(View):
 async def fetch_event_channels():
     global cached_event_channels, last_channel_fetch_time
 
-    register_secret = os.getenv('REGISTER_SECRET', '')
-    url = f"http://{PORTAL_HOST}:{PORTAL_PORT}/api/bot/event-channels"
-    
-    headers = {
-        'User-Agent': 'DSC-Discord-Bot/1.0',
-        'Accept': 'application/json'
-    }
-    if register_secret:
-        headers['X-BOT-SECRET'] = register_secret
+    data = await api_client.api_post(
+        PORTAL_HOST, PORTAL_PORT, '/api/bot/event-channels',
+        secret=_REGISTER_SECRET, org_tag=bot_config.get_org_tag(),
+        timeout_total=10,
+    )
+    if data and data.get('status') == 'ok':
+        cached_event_channels = data.get('channels', [])
+        last_channel_fetch_time = datetime.now()
+        logging.info(f"Updated event channels cache: {len(cached_event_channels)} channels found.")
+    elif data is not None:
+        logging.error(f"Error fetching channels: {data.get('http_status', 'unknown')}")
 
-    try:
-        timeout = aiohttp.ClientTimeout(total=10)
-        connector = aiohttp.TCPConnector(resolver=ThreadedResolver())
-        async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
-            async with session.post(url, headers=headers) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    if data.get('status') == 'ok':
-                        cached_event_channels = data.get('channels', [])
-                        last_channel_fetch_time = datetime.now()
-                        logging.info(f"Updated event channels cache: {len(cached_event_channels)} channels found.")
-                        return cached_event_channels
-                else:
-                    logging.error(f"Error fetching channels: {resp.status}")
-    except Exception as e:
-        logging.error(f"Exception fetching channels: {e}")
-    
     return cached_event_channels
 
-# Cleanup interval configurable via env, default 300s (5 mins)
-@tasks.loop(seconds=int(os.getenv('EVENTS_CLEANUP_INTERVAL', 300)))
+# Cleanup task — default interval, updated via change_interval after config fetch
+@tasks.loop(seconds=300)
 async def cleanup_expired_events_task():
     try:
         global cached_event_channels, last_channel_fetch_time
@@ -660,7 +647,7 @@ async def cleanup_expired_events_task():
                             # Check status
                             # Delete only if configured hours (default 24) passed since end_time
                             if event.end_time:
-                                cleanup_delay = float(os.getenv('EVENT_CLEANUP_DELAY_HOURS', 24))
+                                cleanup_delay = bot_config.get_event_cleanup_delay_hours()
                                 now_utc = datetime.now(timezone.utc)
                                 cleanup_threshold = event.end_time + timedelta(hours=cleanup_delay)
                                 
@@ -711,6 +698,8 @@ def setup(bot):
         last_channel_fetch_time = None
     
     if not cleanup_expired_events_task.is_running():
+        # Apply configured cleanup interval from site config
+        cleanup_expired_events_task.change_interval(seconds=bot_config.get_events_cleanup_interval())
         cleanup_expired_events_task.start()
 
 async def create_scheduled_event(request):
@@ -782,19 +771,6 @@ async def create_scheduled_event(request):
             if not end_time:
                 return web.json_response({'error': 'End time is required for external events'}, status=400)
 
-        # DEBUG PERMISSIONS
-        #me = guild.me
-        #print(f"DEBUG PERMISSIONS:")
-        #print(f"Bot Member: {me.display_name} (ID: {me.id})")
-        #print(f"Guild Permissions (Manage Events): {me.guild_permissions.manage_events}")
-        #print(f"Guild Permissions (Administrator): {me.guild_permissions.administrator}")
-        
-        #if 'channel' in kwargs and kwargs['channel']:
-        #    ch = kwargs['channel']
-        #    ch_perms = ch.permissions_for(me)
-        #    print(f"Channel '{ch.name}' Permissions: View={ch_perms.view_channel}, Connect={ch_perms.connect}, ManageEvents={ch_perms.manage_events}")
-
-        # print(f"Creating event with kwargs: {kwargs}") # Debug log (commented out to reduce noise)
         event = await guild.create_scheduled_event(**kwargs)
         
         # Create Embed Message
@@ -1112,142 +1088,34 @@ async def update_event_message_internal(guild, data):
     assignments = data.get('assignments', [])
     squads = data.get('squads', [])
     useful_vehicles = data.get('useful_vehicles')
-    
+
     channel = guild.get_channel(channel_id)
     if not channel: return False, 'Channel not found'
-    
+
     try:
         msg = await channel.fetch_message(message_id)
     except:
         return False, 'Message not found'
 
     trace = f"refresh:{channel_id}:{message_id}"
-        
-    embed = msg.embeds[0]
-    
-    # Keep image as embed image (big, below fields) and avoid duplicates.
-    image_filename = _find_image_attachment_filename(msg, embed)
-    if image_filename:
-        embed.set_image(url=f"attachment://{image_filename}")
-        embed.set_thumbnail(url=None)
-    else:
-        # If no attachment, don't force anything; just ensure no stray image.
-        if embed.thumbnail and getattr(embed.thumbnail, 'url', None):
-            embed.set_image(url=None)
-        
-    accepted_list = roster.get('accepted', [])
-    maybe_list = roster.get('maybe', [])
-    declined_list = roster.get('declined', [])
-    
-    new_fields = []
-    is_squad_section = False
-    
-    for f in embed.fields:
-        name_lower = f.name.lower()
-        
-        if "partecipano" in name_lower or "forse" in name_lower or "declinano" in name_lower:
-            is_squad_section = False
-            continue
-        if "assegnazioni" in name_lower:
-            is_squad_section = False
-            continue
-        if "squadre" in name_lower:
-            is_squad_section = True
-            continue
-        if "veicoli richiesti" in name_lower:
-            continue
-        
-        # Check for squad fields (icon indicator)
-        if f.name.startswith("🛡️"):
-            continue
-        
-        # Check for layout spacers
-        if f.name == "\u200b":
-            continue
-        
-        if is_squad_section:
-            continue
-            
-        new_fields.append(f)
-    
-    embed.clear_fields()
-    for f in new_fields:
-        embed.add_field(name=f.name, value=f.value, inline=f.inline)
-    
-    if useful_vehicles:
-        embed.add_field(name="🚜 Veicoli Richiesti", value=_escape_md(useful_vehicles), inline=False)
 
-    if data.get('allow_join', True):
-        acc_chunks = _chunk_list(accepted_list)
-        for i, chunk in enumerate(acc_chunks):
-            t_name = f"✅ Partecipano ({len(accepted_list)})" if i == 0 else "✅ (cont.)"
-            embed.add_field(name=t_name, value=chunk, inline=True)
+    # Build a unified res-like dict for _rebuild_event_embed
+    res = {
+        **roster,
+        'assignments': assignments,
+        'squads': squads,
+        'useful_vehicles': useful_vehicles,
+        'allow_join': data.get('allow_join', True),
+        'allow_maybe': data.get('allow_maybe', False),
+        'allow_decline': data.get('allow_decline', True),
+    }
 
-    if data.get('allow_maybe', False):
-        maybe_chunks = _chunk_list(maybe_list)
-        for i, chunk in enumerate(maybe_chunks):
-            t_name = f"🤔 Forse ({len(maybe_list)})" if i == 0 else "🤔 (cont.)"
-            embed.add_field(name=t_name, value=chunk, inline=True)
+    embed = _rebuild_event_embed(msg, res, trace=trace)
+    if embed is None:
+        return False, 'No embed in message'
 
-    if data.get('allow_decline', True):
-        dec_chunks = _chunk_list(declined_list)
-        for i, chunk in enumerate(dec_chunks):
-            t_name = f"❌ Declinano ({len(declined_list)})" if i == 0 else "❌ (cont.)"
-            embed.add_field(name=t_name, value=chunk, inline=True)
-    
-    if squads:
-        embed.add_field(name="\u200b", value="\u200b", inline=True)
-        squads_list = list(squads or [])
-        for idx, sq in enumerate(squads_list):
-            lines = []
-            # Sort members: Leader first
-            sorted_members = sorted(sq['members'], key=lambda x: bool(x.get('is_leader')), reverse=True)
-            for m in sorted_members:
-                icon = "👑 " if m.get('is_leader') else "• "
-                name = _display_user_from_dict(m, name_key='name')
-                set_label = str((m.get('set_name') or '')).strip()
-                if set_label:
-                    lines.append(f"{icon}{name} ({_escape_md(set_label)})")
-                else:
-                    lines.append(f"{icon}{name}")
-            val = '\n'.join(lines) if lines else "Nessun membro"
-            s_name = _escape_md(sq.get('name'))
-            embed.add_field(name=f"🛡️ **{s_name}**", value=val, inline=True)
-            # Force 2-column layout by filling the 3rd slot with an invisible spacer.
-            if (idx % 2) == 1:
-                embed.add_field(name="\u200b", value="\u200b", inline=True)
-
-    if assignments:
-        assign_lines = []
-        for a in assignments:
-            # Handle both old keys (just in case) and new keys
-            # Prefer mention/id if provided, else fall back to names
-            if isinstance(a, dict):
-                u = _display_user_from_dict(a, name_key='user_name')
-            else:
-                u = _escape_md('Unknown')
-            v = _escape_md(a.get('vehicle_name', a.get('vehicle', 'Unknown')))
-            l = _escape_md(a.get('location_name', a.get('location', 'Unknown')))
-            assign_lines.append(f"**{u}**: {v} @ {l}")
-        embed.add_field(name="🚀 Assegnazioni", value='\n'.join(assign_lines), inline=False)
-    
     try:
-        attachments_to_keep = list(getattr(msg, 'attachments', []) or [])
-        if attachments_to_keep:
-            await _safe_message_edit(
-                msg,
-                embed=embed,
-                allowed_mentions=discord.AllowedMentions.none(),
-                attachments=attachments_to_keep,
-                _trace=trace,
-            )
-        else:
-            await _safe_message_edit(
-                msg,
-                embed=embed,
-                allowed_mentions=discord.AllowedMentions.none(),
-                _trace=trace,
-            )
+        await _apply_event_embed_edit(msg, embed, trace=trace)
     except Exception as e:
         return False, f'Edit failed: {e}'
 

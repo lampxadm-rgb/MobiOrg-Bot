@@ -1,6 +1,5 @@
 import os
 import asyncio
-import json
 import logging
 import logging.handlers
 import gzip
@@ -9,8 +8,8 @@ import shutil
 import discord
 from dotenv import load_dotenv
 from aiohttp import web
-import aiohttp
-from aiohttp.resolver import ThreadedResolver
+
+import api_client
 
 load_dotenv()
 
@@ -60,10 +59,6 @@ def setup_logging():
 
 setup_logging()
 
-# Importa il modulo banca
-import banca
-from banca import notify_transazione, notify_item
-
 # Importa modulo eventi
 import events
 import test
@@ -71,18 +66,10 @@ import presences
 import bot_config
 
 TOKEN = os.getenv('DISCORD_TOKEN')
-SITE_URL = os.getenv('SITE_URL')
 PORTAL_HOST = os.getenv('PORTAL_HOST', '127.0.0.1')
 PORTAL_PORT = int(os.getenv('PORTAL_PORT'))
 
-# Force HTTPS if not localhost to avoid 301 redirects converting POST to GET
-#if SITE_URL.startswith('http://') and 'localhost' not in SITE_URL and '127.0.0.1' not in SITE_URL:
-#    SITE_URL = SITE_URL.replace('http://', 'https://')
-# Segreto condiviso tra bot e sito per autorizzare richieste di registrazione
 REGISTER_SECRET = os.getenv('REGISTER_SECRET')
-EQUIPMENT_CHANNEL_ID = os.getenv('EQUIPMENT_CHANNEL_ID')
-MAINTENANCE_CHANNEL_ID = os.getenv('MAINTENANCE_CHANNEL_ID')
-ORG_TAG = os.getenv('ORG_TAG', 'DSC')
 
 # Abilita gli intents necessari per leggere i membri
 intents = discord.Intents.default()
@@ -96,8 +83,6 @@ client = discord.Client(intents=intents)
 # Inizializza il monitoraggio presenze
 presence_monitor = presences.setup(client)
 
-# Collega l'istanza del bot all'oggetto banca
-banca.bot_instance = client
 events.bot_instance = client
 
 #### GESTIRE LE DISCONNESSIONI DEL BOT E IL RIAVVIO DEL WEBSERVER ####
@@ -120,24 +105,6 @@ async def get_members(guild_id: int | None = None):
             return []
         guild = guilds[0]
 
-    # START MODIFICATION - Exclude Verification Role and Bot Managed Roles
-    # VERIF_ROLE_ID = os.getenv('VERIFICATION_ROLE_ID', '').strip()
-    # Now using Cached Config (async fetch if miss)
-    #VERIF_ROLE_ID = await bot_config.get_verification_role_id(PORTAL_HOST, PORTAL_PORT, REGISTER_SECRET)
-    
-    #def get_filtered_roles(member_roles):
-    #    filtered = []
-    #    for role in member_roles:
-    #        if role.name == '@everyone':
-    #            continue
-    #        #if VERIF_ROLE_ID and str(role.id) == VERIF_ROLE_ID:
-    #        #    continue
-    #        if role.managed:
-    #            continue
-    #        filtered.append({'id': role.id, 'name': role.name})
-    #    return filtered
-    # END MODIFICATION
-
     members = []
     # fetch_members è un iterator asincrono che permette di ottenere tutti i membri
     try:
@@ -151,9 +118,8 @@ async def get_members(guild_id: int | None = None):
                 'nick': member.nick,  # Soprannome sul server (se impostato)
                 'discriminator': member.discriminator,
                 'bot': member.bot,
-                'is_owner': member.id == member.guild.owner_id, #modifica BYPASS OWNER
+                'is_owner': member.id == member.guild.owner_id,
                 'roles': [{'id': role.id, 'name': role.name} for role in member.roles if role.name != '@everyone'],
-                # 'roles': get_filtered_roles(member.roles), # START/END MODIFICATION
             })
     except Exception:
         # In caso di errori, prova a usare la cache dei membri
@@ -167,167 +133,11 @@ async def get_members(guild_id: int | None = None):
                 'nick': member.nick,  # Soprannome sul server (se impostato)
                 'discriminator': member.discriminator,
                 'bot': member.bot,
-                'is_owner': member.id == member.guild.owner_id, #modifica BYPASS OWNER
+                'is_owner': member.id == member.guild.owner_id,
                 'roles': [{'id': role.id, 'name': role.name} for role in member.roles if role.name != '@everyone'],
-                # 'roles': get_filtered_roles(member.roles), # START/END MODIFICATION
             })
 
     return members
-
-
-async def update_equipment_handler(request):
-    try:
-        data = await request.json()
-    except Exception:
-        return web.json_response({'error': 'Invalid JSON'}, status=400)
-
-    channel_id = EQUIPMENT_CHANNEL_ID
-    if not channel_id:
-        logging.warning("⚠️ EQUIPMENT_CHANNEL_ID non configurato")
-        return web.json_response({'error': 'EQUIPMENT_CHANNEL_ID not set'}, status=500)
-    
-    try:
-        channel = client.get_channel(int(channel_id))
-        if not channel:
-            try:
-                channel = await client.fetch_channel(int(channel_id))
-            except Exception:
-                pass
-    except ValueError:
-        return web.json_response({'error': 'Invalid channel ID format'}, status=500)
-
-    if not channel:
-        logging.warning(f"⚠️ Canale equipaggiamenti {channel_id} non trovato")
-        return web.json_response({'error': 'Channel not found'}, status=404)
-
-    try:
-        await channel.purge(limit=20) # Pulisce gli ultimi 20 messaggi - aumentarlo o eliminare del tutto il limite se necessario
-    except Exception as e:
-        logging.error(f"⚠️ Errore pulizia canale equipaggiamenti: {e}")
-
-    embed_header = discord.Embed(
-        title="🛡️ Unit Loadouts Configuration",
-        description="Configurazione attuale degli equipaggiamenti per le unità.",
-        color=discord.Color.gold()
-    )
-    await channel.send(embed=embed_header)
-
-    roles = data.get('roles', [])
-    
-    for role in roles:
-        role_name = role.get('role_name', 'Unknown Role')
-        sets = role.get('sets', [])
-        
-        if not sets:
-            continue
-
-        embed = discord.Embed(title=f"🛡️ {role_name}", color=discord.Color.blue())
-        
-        for s in sets:
-            set_name = s.get('name', 'Unnamed Set')
-            helmet = s.get('helmet', 'N/A')
-            undersuit = s.get('undersuit', 'N/A')
-            weapons = s.get('weapons', [])
-            
-            desc_lines = []
-            desc_lines.append(f"**Helmet:** {helmet}")
-            desc_lines.append(f"**Undersuit:** {undersuit}")
-            
-            if s.get('torso'): desc_lines.append(f"**Torso:** {s['torso']}")
-            if s.get('arms'): desc_lines.append(f"**Arms:** {s['arms']}")
-            if s.get('legs'): desc_lines.append(f"**Legs:** {s['legs']}")
-            if s.get('backpack'): desc_lines.append(f"**Backpack:** {s['backpack']}")
-            
-            if weapons:
-                w_list = ", ".join(weapons)
-                desc_lines.append(f"**Weapons:** {w_list}")
-            
-            embed.add_field(name=f"🔹 {set_name}", value="\n".join(desc_lines), inline=False)
-        
-        await channel.send(embed=embed)
-
-    return web.json_response({'status': 'ok'})
-
-
-async def _resolve_maintenance_channel(channel_id: str | None = None):
-    """Resolve a suitable text channel for maintenance announcements."""
-    if not client.is_ready():
-        return None
-
-    cid = (channel_id or '').strip()
-    if not cid:
-        cid = (MAINTENANCE_CHANNEL_ID or '').strip()
-
-    if cid:
-        try:
-            ch = client.get_channel(int(cid))
-            if ch is None:
-                ch = await client.fetch_channel(int(cid))
-            return ch
-        except Exception:
-            pass
-
-    # Fallback: try to find a "general" channel in the first guild
-    guilds = client.guilds
-    if not guilds:
-        return None
-
-    guild = guilds[0]
-    candidates = []
-    try:
-        candidates = list(getattr(guild, 'text_channels', []) or [])
-    except Exception:
-        candidates = []
-
-    preferred_names = {'generale', 'general', 'chat', 'lobby'}
-    for ch in candidates:
-        try:
-            if (ch.name or '').lower() in preferred_names:
-                return ch
-        except Exception:
-            continue
-
-    # Last resort: first text channel
-    return candidates[0] if candidates else None
-
-
-async def announce_maintenance_handler(request):
-    try:
-        data = await request.json()
-    except Exception:
-        return web.json_response({'error': 'Invalid JSON'}, status=400)
-
-    # Reuse REGISTER_SECRET as shared secret (best effort)
-    if REGISTER_SECRET:
-        if (data.get('secret') or '') != REGISTER_SECRET:
-            return web.json_response({'error': 'Forbidden'}, status=403)
-    else:
-        # If no secret is configured, only allow localhost calls.
-        peer = request.remote or ''
-        if peer not in ('127.0.0.1', '::1', 'localhost'):
-            return web.json_response({'error': 'Forbidden'}, status=403)
-
-    if not client.is_ready():
-        return web.json_response({'error': 'Bot not ready'}, status=503)
-
-    message = (data.get('message') or '').strip()
-    if not message:
-    #    message = '@everyone vado offline per manutenzione, ci vediamo tra pochi secondi... spero'
-        return web.json_response({'status': 'warning', 'detail': 'Empty message, nothing sent'})
-
-    channel_id = (data.get('channel_id') or '').strip() if isinstance(data.get('channel_id'), str) else None
-
-    ch = await _resolve_maintenance_channel(channel_id)
-    if ch is None:
-        return web.json_response({'error': 'No channel available'}, status=404)
-
-    try:
-        allowed = discord.AllowedMentions(everyone=True, users=False, roles=False)
-        await ch.send(message, allowed_mentions=allowed)
-        return web.json_response({'status': 'ok'})
-    except Exception as e:
-        logging.error(f"❌ Errore invio annuncio manutenzione: {type(e).__name__}: {e}")
-        return web.json_response({'error': 'Send failed'}, status=500)
 
 
 async def start_webserver():
@@ -392,11 +202,7 @@ async def start_webserver():
 
     app.add_routes([web.get('/members', members_handler)])
     app.add_routes([web.get('/members/{user_id}', member_handler)])
-    app.router.add_post('/transazione-notification', notify_transazione)
-    app.router.add_post('/item-notification', notify_item)
-    app.router.add_post('/update-equipment', update_equipment_handler)
-    app.router.add_post('/announce-maintenance', announce_maintenance_handler)
-    
+
     # Event routes
     app.router.add_post('/create-event', events.create_scheduled_event)
     app.router.add_post('/edit-event', events.edit_scheduled_event)
@@ -407,34 +213,11 @@ async def start_webserver():
     runner = web.AppRunner(app)
     await runner.setup()
     
-    # Prova prima sulla porta 8080, se occupata prova porte alternative
-    #ports = [8080, 8081, 8082, 8083]
-    #site = None
-    
-    #for port in ports:
-    #    try:
-    #        site = web.TCPSite(runner, '0.0.0.0', port)
-    #        await site.start()
-    #        logging.info(f'✅ Web server running on http://0.0.0.0:{port}')
-    #        break
-    #    except OSError as e:
-    #        if e.errno == 98:  # Address already in use
-    #            logging.warning(f'⚠️ Porta {port} già in uso, provo la successiva...')
-    #            continue
-    #        else:
-    #            logging.error(f'❌ Errore avvio webserver sulla porta {port}: {e}')
-    #            raise
-    
-    #if site is None:
-    #    logging.error('❌ Impossibile avviare il webserver: tutte le porte sono occupate')
-    
     bot_host = os.getenv('BOT_HOST', '127.0.0.1')
-    #bot_port = int(os.getenv('BOT_PORT'))
     try:
         bot_port = int(os.getenv('BOT_PORT'))
     except Exception:
         logging.warning('⚠️ BOT_PORT not configured')
-    #    bot_port = 8081
     site = None
     try:
         site = web.TCPSite(runner, bot_host, bot_port)
@@ -449,53 +232,36 @@ async def start_webserver():
 
 async def lock_user_on_site(discord_id: int, reason: str = "removed"):
     """Invia richiesta al sito per bloccare un utente e terminare la sua sessione"""
-    
-    url = f"http://{PORTAL_HOST}:{PORTAL_PORT}/api/bot/user"
     payload = {
         'discord_id': discord_id,
         'reason': reason
     }
-    
-    #if REGISTER_SECRET:
-    #    payload['secret'] = REGISTER_SECRET
-    
-    headers = {
-        'User-Agent': ORG_TAG + '-Discord-Bot/1.0',
-        'Accept': 'application/json'
-    }
 
-    if REGISTER_SECRET:
-        headers['X-BOT-SECRET'] = REGISTER_SECRET
+    data = await api_client.api_post(
+        PORTAL_HOST, PORTAL_PORT, '/api/bot/user',
+        payload=payload, secret=REGISTER_SECRET, org_tag=bot_config.get_org_tag(),
+        timeout_total=10, timeout_connect=5, timeout_read=5,
+    )
 
-    try:
-        timeout = aiohttp.ClientTimeout(total=10, connect=5, sock_read=5)
-        connector = aiohttp.TCPConnector(resolver=ThreadedResolver())
-        async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
-            async with session.post(url, json=payload, headers=headers) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    if data.get('locked'):
-                        logging.info(f"✅ Utente {discord_id} bloccato sul sito: {reason}")
-                    return True
-                else:
-                    logging.warning(f"⚠️ Errore blocco utente {discord_id}: HTTP {resp.status}")
-                    return False
-    except Exception as e:
-        logging.error(f"❌ Errore comunicazione con sito per blocco utente {discord_id}: {e}")
+    if data is None:
+        logging.error(f"❌ Errore comunicazione con sito per blocco utente {discord_id}: network/timeout")
         return False
+    if data.get('locked'):
+        logging.info(f"✅ Utente {discord_id} bloccato sul sito: {reason}")
+        return True
+    if data.get('http_status') and data.get('http_status') != 200:
+        logging.warning(f"⚠️ Errore blocco utente {discord_id}: HTTP {data.get('http_status')}")
+    return True
 
 
 async def sync_user_on_site(member: discord.Member):
     """Sincronizza i ruoli Discord di un utente sul sito usando l'endpoint di lock (che gestisce anche i ruoli)"""
-    url = f"http://{PORTAL_HOST}:{PORTAL_PORT}/api/bot/user"
-    
     roles = []
     for role in member.roles:
         if role.name == '@everyone':
             continue
-
         roles.append({'id': role.id, 'name': role.name})
-    
+
     # Owner Bypass
     if member.id == member.guild.owner_id:
         roles.append({'id': 'DISCORD_OWNER', 'name': 'Discord Owner'})
@@ -507,89 +273,53 @@ async def sync_user_on_site(member: discord.Member):
         'nick': member.nick,
         'roles': roles
     }
-    
-    # Invia il secret nell'header
-    #if REGISTER_SECRET:
-    #    payload['secret'] = REGISTER_SECRET
-    
-    headers = {
-        'User-Agent': ORG_TAG + '-Discord-Bot/1.0',
-        'Accept': 'application/json'
-    }
 
-    if REGISTER_SECRET:
-        headers['X-BOT-SECRET'] = REGISTER_SECRET
+    data = await api_client.api_post(
+        PORTAL_HOST, PORTAL_PORT, '/api/bot/user',
+        payload=payload, secret=REGISTER_SECRET, org_tag=bot_config.get_org_tag(),
+        timeout_total=10, timeout_connect=5, timeout_read=5,
+    )
 
-    try:
-        timeout = aiohttp.ClientTimeout(total=10, connect=5, sock_read=5)
-        connector = aiohttp.TCPConnector(resolver=ThreadedResolver())
-        async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
-            async with session.post(url, json=payload, headers=headers) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    if data.get('updated'):
-                        logging.info(f"✅ Ruoli sincronizzati per {member.name} ({member.id}): {len(roles)} ruoli")
-                    return True
-                else:
-                    logging.warning(f"⚠️ Errore sincronizzazione ruoli {member.id}: HTTP {resp.status}")
-                    return False
-    except Exception as e:
-        logging.error(f"❌ Errore comunicazione con sito per sincronizzazione ruoli {member.id}: {e}")
+    if data is None:
+        logging.error(f"❌ Errore comunicazione con sito per sincronizzazione ruoli {member.id}: network/timeout")
         return False
+    if data.get('updated'):
+        logging.info(f"✅ Ruoli sincronizzati per {member.name} ({member.id}): {len(roles)} ruoli")
+    elif data.get('http_status') and data.get('http_status') != 200:
+        logging.warning(f"⚠️ Errore sincronizzazione ruoli {member.id}: HTTP {data.get('http_status')}")
+    return True
 
 
 async def sync_all_roles(guild: discord.Guild):
     """Sincronizza tutti i ruoli del server con il database"""
-    url = f"http://{PORTAL_HOST}:{PORTAL_PORT}/api/bot/sync-roles"
-    
-    # START MODIFICATION - Exclude Verification Role and Bot Managed Roles
-    #VERIF_ROLE_ID = os.getenv('VERIFICATION_ROLE_ID', '').strip()
-
-    # Raccogli tutti i ruoli tranne @everyone
+    # Raccogli tutti i ruoli tranne @everyone e i ruoli gestiti da integrazioni
     roles_data = []
     for role in guild.roles:
         if role.name == '@everyone':
             continue
-            
-        # Esclude ruoli gestiti da integrazioni (come il ruolo del bot stesso)
         if role.managed:
             continue
-            
         roles_data.append({
             'id': str(role.id),
             'name': role.name
         })
-            
-    payload = {
-        'roles': roles_data
-    }
-    
-    #if REGISTER_SECRET:
-    #    payload['secret'] = REGISTER_SECRET
-        
-    headers = {
-        'User-Agent': ORG_TAG + '-Discord-Bot/1.0',
-        'Accept': 'application/json'
-    }
 
-    if REGISTER_SECRET:
-        headers['X-BOT-SECRET'] = REGISTER_SECRET
+    payload = {'roles': roles_data}
 
-    try:
-        timeout = aiohttp.ClientTimeout(total=10, connect=5, sock_read=5)
-        connector = aiohttp.TCPConnector(resolver=ThreadedResolver())
-        async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
-            async with session.post(url, json=payload, headers=headers) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    logging.info(f"✅ Ruoli sincronizzati per {guild.name}: {data.get('message')}")
-                    return True
-                else:
-                    logging.warning(f"⚠️ Errore sincronizzazione ruoli {guild.name}: HTTP {resp.status}")
-                    return False
-    except Exception as e:
-        logging.error(f"❌ Errore comunicazione con sito per sincronizzazione ruoli: {e}")
+    data = await api_client.api_post(
+        PORTAL_HOST, PORTAL_PORT, '/api/bot/sync-roles',
+        payload=payload, secret=REGISTER_SECRET, org_tag=bot_config.get_org_tag(),
+        timeout_total=10, timeout_connect=5, timeout_read=5,
+    )
+
+    if data is None:
+        logging.error(f"❌ Errore comunicazione con sito per sincronizzazione ruoli: network/timeout")
         return False
+    if data.get('http_status') and data.get('http_status') != 200:
+        logging.warning(f"⚠️ Errore sincronizzazione ruoli {guild.name}: HTTP {data.get('http_status')}")
+        return False
+    logging.info(f"✅ Ruoli sincronizzati per {guild.name}: {data.get('message', '')}")
+    return True
 
 
 # Variabile globale per tracciare se il setup iniziale è stato fatto
@@ -661,25 +391,6 @@ async def on_member_update(before: discord.Member, after: discord.Member):
         # Sincronizza sempre i ruoli aggiornati sul sito
         logging.info(f"🔄 Sincronizzazione ruoli per {after.name} ({after.id})")
         await sync_user_on_site(after)
-        
-        # Se i ruoli sono cambiati, controlla il ruolo di verifica
-        #if roles_changed:
-        #    VERIF_ROLE_ID = await bot_config.get_verification_role_id(PORTAL_HOST, PORTAL_PORT, REGISTER_SECRET)
-            
-        #    if VERIF_ROLE_ID:
-                # Controlla se aveva il ruolo verificato prima
-        #        had_verified = any(str(role.id) == VERIF_ROLE_ID for role in before.roles)
-                # Controlla se ha il ruolo verificato ora
-        #        has_verified = any(str(role.id) == VERIF_ROLE_ID for role in after.roles)
-                
-                # Se aveva il ruolo e ora non ce l'ha più, blocca l'utente
-                # START MODIFICATION - Owner Bypass
-        #        is_owner = after.guild.owner_id == after.id
-                # if had_verified and not has_verified:
-        #        if had_verified and not has_verified and not is_owner:
-                # END MODIFICATION
-        #            logging.warning(f"⚠️ {after.name} ({after.id}) ha perso il ruolo di verifica")
-        #            await lock_user_on_site(after.id, "verification_role_removed")
 
 
 @client.event
@@ -712,100 +423,8 @@ async def on_message(message: discord.Message):
 
     content = (message.content or '').strip()
     
-    # Test commands
-    await test.handle_test_commands(message, client)
-    
-    # Debug command: mostra i ruoli dell'utente nel server !myroles
-    if content.lower().startswith('!myroles'):
-        if message.guild is None:
-            try:
-                await message.reply("Sei in DM — nessun ruolo disponibile qui.")
-            except Exception:
-                pass
-            return
-
-        gm = message.guild.get_member(message.author.id)
-        if gm is None:
-            try:
-                gm = await message.guild.fetch_member(message.author.id)
-            except Exception:
-                gm = None
-
-        if not gm:
-            try:
-                await message.reply("Non sono riuscito a recuperare i tuoi ruoli (problema di cache/permessi).")
-            except Exception:
-                pass
-            return
-
-        role_names = [r.name for r in gm.roles if r.name != '@everyone']
-        if not role_names:
-            msg = "Non hai ruoli personalizzati"
-        else:
-            msg = "I tuoi ruoli: " + ", ".join(role_names)
-        try:
-            await message.reply(msg)
-        except Exception:
-            pass
-        return
-    
-    # Test comando: verifica connessione al database via sito !testconnection
-    if content.lower().startswith('!testconnection') or content.lower().startswith('/testconnection'):
-        try:
-            await message.reply("🔄 Test connessione in corso...")
-            
-            # Endpoint di test (puoi crearlo sul sito o usare uno esistente)
-            url = f"http://{PORTAL_HOST}:{PORTAL_PORT}/api/bot/test"
-            payload = {}
-            
-            # Invia il segreto nel payload JSON
-            #if REGISTER_SECRET:
-            #    payload['secret'] = REGISTER_SECRET
-            
-            headers = {
-                'User-Agent': ORG_TAG + '-Discord-Bot/1.0',
-                'Accept': 'application/json'
-            }
-
-            if REGISTER_SECRET:
-                headers['X-BOT-SECRET'] = REGISTER_SECRET
-            
-            timeout = aiohttp.ClientTimeout(total=10, connect=5, sock_read=5)
-            # Usa il resolver DNS del sistema (più stabile di aiodns)
-            connector = aiohttp.TCPConnector(resolver=ThreadedResolver())
-            async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
-                async with session.post(url, json=payload, headers=headers) as resp:
-                    try:
-                        data = await resp.json()
-                    except Exception:
-                        text = await resp.text()
-                        data = {'status': 'error', 'message': text}
-                    
-                    if resp.status == 200 and data.get('status') == 'ok':
-                        db_status = data.get('database', 'N/A')
-                        user_count = data.get('user_count', 'N/A')
-                        msg = f"✅ Connessione OK!\n📊 Database: {db_status}\n👥 Utenti registrati: {user_count}"
-                    else:
-                        msg = f"⚠️ Connessione parziale: {data.get('message', 'Errore sconosciuto')}"
-                    
-                    await message.reply(msg)
-        except asyncio.TimeoutError:
-            try:
-                await message.reply("❌ Timeout: il sito non risponde.")
-            except Exception:
-                pass
-        except aiohttp.ClientError as e:
-            try:
-                await message.reply(f"❌ Errore di rete: {type(e).__name__}")
-            except Exception:
-                pass
-        except Exception as e:
-            logging.error(f"Errore test connessione: {e}")
-            try:
-                await message.reply(f"❌ Errore: {e}")
-            except Exception:
-                pass
-        return
+    # Test & diagnostic commands (myroles, testconnection, partecipa/declina/annulla/forse)
+    await test.handle_test_commands(message, client, PORTAL_HOST, PORTAL_PORT, REGISTER_SECRET)
     
     # Comando semplice: !registrami
     if content.lower().startswith('!registrami') or content.lower().startswith('/registrami'):
@@ -842,7 +461,7 @@ async def on_message(message: discord.Message):
                     has_verified = True
 
         # Se non abbiamo trovato il ruolo verificato, rispondi
-        # START MODIFICATION - Owner Bypass
+        # Owner Bypass
         is_owner = message.guild.owner_id == member.id
         
         if is_owner:
@@ -850,9 +469,7 @@ async def on_message(message: discord.Message):
             # Inject special owner role
             roles.append({'id': 'DISCORD_OWNER', 'name': 'Discord Owner'})
 
-        # if not has_verified:
         if not has_verified and not is_owner:
-        # END MODIFICATION
             try:
                 await message.reply(f"❌ Devi avere il ruolo di verifica per poter richiedere l'iscrizione.")
             except Exception:
@@ -867,75 +484,45 @@ async def on_message(message: discord.Message):
             'roles': roles,
         }
 
-        url = f"http://{PORTAL_HOST}:{PORTAL_PORT}/api/bot/register"
-        # Invia il segreto nel payload JSON per evitare blocchi di ModSecurity e compatibilità
-        #if REGISTER_SECRET:
-        #   payload['secret'] = REGISTER_SECRET
+        data = await api_client.api_post(
+            PORTAL_HOST, PORTAL_PORT, '/api/bot/register',
+            payload=payload, secret=REGISTER_SECRET, org_tag=bot_config.get_org_tag(),
+            timeout_total=30, timeout_connect=10, timeout_read=10,
+        )
 
-        headers = {
-            'User-Agent': ORG_TAG + '-Discord-Bot/1.0',
-            'Accept': 'application/json'
-        }
-        if REGISTER_SECRET:
-            headers['X-BOT-SECRET'] = REGISTER_SECRET
+        if data is None:
+            logging.error(f"Timeout/errore rete durante la registrazione per {member.name}")
+            try:
+                await message.reply("❌ Timeout o errore di rete durante la comunicazione con il sito. Riprova più tardi.")
+            except Exception:
+                pass
+            return
 
-        try:
-            # Timeout più lungo per gestire problemi DNS
-            timeout = aiohttp.ClientTimeout(total=30, connect=10, sock_read=10)
-            # Usa il resolver DNS del sistema (più stabile di aiodns)
-            connector = aiohttp.TCPConnector(resolver=ThreadedResolver())
-            async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
-                async with session.post(url, json=payload, headers=headers) as resp:
-                    text = await resp.text()
+        if data.get('status') == 'ok' and 'http_status' not in data:
+            password = data.get('password')
+
+            # Invia prima il messaggio di conferma nel canale
+            try:
+                await message.reply(f"✅ Richiesta di registrazione inviata per {member.mention}. Ti invierò la password in DM.")
+            except Exception as reply_err:
+                logging.error(f"Errore invio risposta canale: {reply_err}")
+
+            # Poi invia la password in DM
+            if password:
+                try:
+                    dm = await member.create_dm()
+                    await dm.send(f"La tua password temporanea per il sito è: {password}\nConservala e cambiala dopo il primo accesso a {bot_config.get_site_url()}.")
+                except Exception as dm_err:
+                    logging.error(f"Errore invio DM: {dm_err}")
                     try:
-                        data = await resp.json()
+                        await message.reply(f"⚠️ Non sono riuscito a inviarti la password in DM: {dm_err}")
                     except Exception:
-                        data = {'status': 'error', 'message': text}
-
-                    if resp.status == 200 and data.get('status') == 'ok':
-                        username = data.get('username')
-                        password = data.get('password')
-                        
-                        # Invia prima il messaggio di conferma nel canale
-                        try:
-                            await message.reply(f"✅ Richiesta di registrazione inviata per {member.mention}. Ti invierò la password in DM.")
-                        except Exception as reply_err:
-                            logging.error(f"Errore invio risposta canale: {reply_err}")
-                        
-                        # Poi invia la password in DM
-                        if password:
-                            try:
-                                dm = await member.create_dm()
-                                await dm.send(f"La tua password temporanea per il sito è: {password}\nConservala e cambiala dopo il primo accesso a {SITE_URL}.")
-                            except Exception as dm_err:
-                                logging.error(f"Errore invio DM: {dm_err}")
-                                try:
-                                    await message.reply(f"⚠️ Non sono riuscito a inviarti la password in DM: {dm_err}")
-                                except Exception:
-                                    pass
-                    else:
-                        try:
-                            await message.reply(f"❌ Errore registrazione: {data.get('message', text)}")
-                        except Exception as reply_err:
-                            logging.error(f"Errore invio risposta errore: {reply_err}")
-        except asyncio.TimeoutError:
-            logging.error(f"Timeout durante la registrazione per {member.name}")
+                        pass
+        else:
             try:
-                await message.reply("❌ Timeout durante la comunicazione con il sito. Riprova tra qualche secondo.")
-            except Exception:
-                pass
-        except aiohttp.ClientError as e:
-            logging.error(f"Errore client HTTP per {member.name}: {e}")
-            try:
-                await message.reply(f"❌ Errore di rete durante la comunicazione con il sito. Riprova più tardi.")
-            except Exception:
-                pass
-        except Exception as e:
-            logging.error(f"Errore generico durante registrazione {member.name}: {e}")
-            try:
-                await message.reply(f"❌ Errore comunicazione con il sito: {e}")
-            except Exception:
-                pass
+                await message.reply(f"❌ Errore registrazione: {data.get('message', 'Errore sconosciuto')}")
+            except Exception as reply_err:
+                logging.error(f"Errore invio risposta errore: {reply_err}")
         return
 
     # Comando: !resetpassword (o /resetpassword)
@@ -969,11 +556,9 @@ async def on_message(message: discord.Message):
                     has_verified = True
                     break
         # Se non abbiamo trovato il ruolo verificato, rispondi
-        # START MODIFICATION - Owner Bypass
+        # Owner Bypass
         is_owner = message.guild.owner_id == member.id
-        # if not has_verified:
         if not has_verified and not is_owner:
-        # END MODIFICATION
             try:
                 await message.reply(f"❌ Devi avere il ruolo di verifica per poter resettare la password.")
             except Exception:
@@ -984,93 +569,45 @@ async def on_message(message: discord.Message):
             'discord_id': member.id,
         }
 
-        url = f"http://{PORTAL_HOST}:{PORTAL_PORT}/api/bot/reset-password"
-        # Invia il segreto nel payload JSON
-        #if REGISTER_SECRET:
-        #    payload['secret'] = REGISTER_SECRET
+        data = await api_client.api_post(
+            PORTAL_HOST, PORTAL_PORT, '/api/bot/reset-password',
+            payload=payload, secret=REGISTER_SECRET, org_tag=bot_config.get_org_tag(),
+            timeout_total=30, timeout_connect=10, timeout_read=10,
+        )
 
-        headers = {
-            'User-Agent': ORG_TAG + '-Discord-Bot/1.0',
-            'Accept': 'application/json'
-        }
-        if REGISTER_SECRET:
-             headers['X-BOT-SECRET'] = REGISTER_SECRET
+        if data is None:
+            logging.error(f"Timeout/errore rete durante il reset password per {member.name}")
+            try:
+                await message.reply("❌ Timeout o errore di rete durante la comunicazione con il sito. Riprova più tardi.")
+            except Exception:
+                pass
+            return
 
-        try:
-            # Timeout più lungo per gestire problemi DNS
-            timeout = aiohttp.ClientTimeout(total=30, connect=10, sock_read=10)
-            # Usa il resolver DNS del sistema (più stabile di aiodns)
-            connector = aiohttp.TCPConnector(resolver=ThreadedResolver())
-            async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
-                async with session.post(url, json=payload, headers=headers) as resp:
-                    text = await resp.text()
+        if data.get('status') == 'ok' and 'http_status' not in data:
+            password = data.get('password', '')
+
+            # Invia prima il messaggio di conferma nel canale
+            try:
+                await message.reply(f"✅ Password resettata con successo per {member.mention}. Ti invierò la nuova password in DM.")
+            except Exception as reply_err:
+                logging.error(f"Errore invio risposta canale: {reply_err}")
+
+            # Poi invia la password in DM
+            if password:
+                try:
+                    dm = await member.create_dm()
+                    await dm.send(f"La tua nuova password temporanea per il sito è: {password}\nConservala e cambiala dopo il primo accesso a {bot_config.get_site_url()}.")
+                except Exception as dm_err:
+                    logging.error(f"Errore invio DM: {dm_err}")
                     try:
-                        data = await resp.json()
+                        await message.reply(f"⚠️ Non sono riuscito a inviarti la password in DM: {dm_err}")
                     except Exception:
-                        data = {'status': 'error', 'message': text}
-
-                    if resp.status == 200 and data.get('status') == 'ok':
-                        username = data.get('username', '')
-                        password = data.get('password', '')
-                        
-                        # Invia prima il messaggio di conferma nel canale
-                        try:
-                            await message.reply(f"✅ Password resettata con successo per {member.mention}. Ti invierò la nuova password in DM.")
-                        except Exception as reply_err:
-                            logging.error(f"Errore invio risposta canale: {reply_err}")
-                        
-                        # Poi invia la password in DM
-                        if password:
-                            try:
-                                dm = await member.create_dm()
-                                await dm.send(f"La tua nuova password temporanea per il sito è: {password}\nConservala e cambiala dopo il primo accesso a {SITE_URL}.")
-                            except Exception as dm_err:
-                                logging.error(f"Errore invio DM: {dm_err}")
-                                try:
-                                    await message.reply(f"⚠️ Non sono riuscito a inviarti la password in DM: {dm_err}")
-                                except Exception:
-                                    pass
-                    else:
-                        try:
-                            await message.reply(f"❌ Errore reset password: {data.get('message', text)}")
-                        except Exception as reply_err:
-                            logging.error(f"Errore invio risposta errore: {reply_err}")
-        except asyncio.TimeoutError:
-            logging.error(f"Timeout durante il reset password per {member.name}")
+                        pass
+        else:
             try:
-                await message.reply("❌ Timeout durante la comunicazione con il sito. Riprova tra qualche secondo.")
-            except Exception:
-                pass
-        except aiohttp.ClientError as e:
-            logging.error(f"Errore client HTTP per {member.name}: {e}")
-            try:
-                await message.reply(f"❌ Errore di rete durante la comunicazione con il sito. Riprova più tardi.")
-            except Exception:
-                pass
-        except Exception as e:
-            logging.error(f"Errore generico durante reset password {member.name}: {e}")
-            try:
-                await message.reply(f"❌ Errore comunicazione con il sito: {e}")
-            except Exception:
-                pass
-        return
-    
-    # Comando: !conferma id
-    if content.lower().startswith('!conferma') or content.lower().startswith('/conferma'):
-        await banca.handle_conferma_command(message)
-        return
-    # Comando: !donazione (o /donazione)
-    if content.lower().startswith('!donazione') or content.lower().startswith('/donazione'):
-        await banca.handle_donazione_command(message)
-        return
-    # Comando: !donazione (o /donazione)
-    if content.lower().startswith('!prelievo') or content.lower().startswith('/prelievo'):
-        await banca.handle_prelievo_command(message)
-        return
-    
-    # Comando: !rifiuta (o /rifiuta)
-    if content.lower().startswith('!rifiuta') or content.lower().startswith('/rifiuta'):
-        await banca.handle_rifiuta_command(message)
+                await message.reply(f"❌ Errore reset password: {data.get('message', 'Errore sconosciuto')}")
+            except Exception as reply_err:
+                logging.error(f"Errore invio risposta errore: {reply_err}")
         return
 
 

@@ -2,67 +2,48 @@ import discord
 from discord.ext import tasks
 import os
 import logging
-import aiohttp
 import asyncio
-from aiohttp.resolver import ThreadedResolver
 
 import events
 import bot_config
+import api_client
 
-ORG_TAG = os.getenv('ORG_TAG', 'DSC')
-CHECK_INTERVAL = int(os.getenv('EVENT_CHECK_INTERVAL', 60))
 PORTAL_HOST = os.getenv('PORTAL_HOST', '127.0.0.1')
 PORTAL_PORT = int(os.getenv('PORTAL_PORT', '81'))
 
 class PresenceMonitor:
     def __init__(self, client):
         self.client = client
-        #self.site_url = os.getenv('SITE_URL', 'http://localhost')
-        self.site_url = f"http://{PORTAL_HOST}:{PORTAL_PORT}"
-        # Force HTTPS if not localhost to avoid 301 redirects converting POST to GET
-        #if self.site_url.startswith('http://') and 'localhost' not in self.site_url and '127.0.0.1' not in self.site_url:
-        #    self.site_url = self.site_url.replace('http://', 'https://')
         self.register_secret = os.getenv('REGISTER_SECRET', '')
-        self.event_presence_percent = float(os.getenv('EVENT_PRESENCE', '50')) # Default 50%
-        # self.presence_task.start() # Removed: started manually in on_ready
 
     def start(self):
         if not self.presence_task.is_running():
+            # Apply configured interval from site config
+            self.presence_task.change_interval(seconds=bot_config.get_event_check_interval())
             self.presence_task.start()
 
     def cog_unload(self):
         self.presence_task.cancel()
 
     async def call_api(self, action, data=None):
-        url = self.site_url.rstrip('/') + '/api/bot/presence'
         payload = {
             'action': action
         }
         if data:
             payload.update(data)
-            
-        headers = {
-            'User-Agent': ORG_TAG + '-Discord-Bot/1.0',
-            'Accept': 'application/json'
-        }
-        if self.register_secret:
-            headers['X-BOT-SECRET'] = self.register_secret
 
-        try:
-            timeout = aiohttp.ClientTimeout(total=10)
-            connector = aiohttp.TCPConnector(resolver=ThreadedResolver())
-            async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
-                async with session.post(url, json=payload, headers=headers) as resp:
-                    if resp.status == 200:
-                        return await resp.json()
-                    else:
-                        logging.error(f"Presence API Error {resp.status}: {await resp.text()}")
-                        return None
-        except Exception as e:
-            logging.error(f"Presence API Exception: {e}")
-            return None
+        result = await api_client.api_post(
+            PORTAL_HOST, PORTAL_PORT, '/api/bot/presence',
+            payload=payload, secret=self.register_secret, org_tag=bot_config.get_org_tag(),
+            timeout_total=10,
+        )
+        if result is None:
+            logging.error("Presence API Exception: network/timeout error")
+        elif result.get('http_status') and result.get('http_status') != 200:
+            logging.error(f"Presence API Error {result.get('http_status')}: {result.get('message', '')}")
+        return result
 
-    @tasks.loop(seconds=CHECK_INTERVAL)
+    @tasks.loop(seconds=60)  # Default, updated via change_interval on start
     async def presence_task(self):
         # 1. Get active events
         response = await self.call_api('get_active_events')
@@ -118,7 +99,7 @@ class PresenceMonitor:
                     await self.call_api('update_presence', {
                         'event_id': event_id,
                         'discord_ids': present_users,
-                        'increment': CHECK_INTERVAL / 60
+                        'increment': bot_config.get_event_check_interval() / 60
                     })
 
                 # Update Discord Message with latest data
@@ -132,7 +113,7 @@ class PresenceMonitor:
 
         # 3. Finalize ended events
         # We call this every time to ensure we catch events that just ended
-        fin_response = await self.call_api('finalize_events', {'threshold_percent': self.event_presence_percent})
+        fin_response = await self.call_api('finalize_events', {'threshold_percent': bot_config.get_event_presence()})
         
         if fin_response and fin_response.get('status') == 'ok':
             finalized = fin_response.get('finalized_events', [])
