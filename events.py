@@ -13,15 +13,12 @@ from urllib.parse import urlparse
 import asyncio
 
 import api_client
-import bot_config
-
-PORTAL_HOST = os.getenv('PORTAL_HOST', '127.0.0.1')
-PORTAL_PORT = int(os.getenv('PORTAL_PORT', '81'))
-_REGISTER_SECRET = os.getenv('REGISTER_SECRET', '')
+from guild_routing import routing_manager
+from guild_config import GuildConfig
 
 bot_instance = None
-cached_event_channels = []
-last_channel_fetch_time = None
+# Per-guild event channel cache: {guild_id: {'channels': [...], 'fetched_at': datetime}}
+_guild_channel_cache: dict[int, dict] = {}
 
 # Verbose debugging for embed/attachments toggling.
 # Enable with: DISCORD_EMBED_DEBUG=1
@@ -308,7 +305,11 @@ def generate_google_calendar_link(name, start_dt, end_dt, description, location)
     link = f"{base}&text={quote(name)}&dates={start_str}/{end_str}&details={quote(description)}&location={quote(location or '')}"
     return link
 
-async def send_signup_to_site(discord_id, message_id, status, user_data=None, force_expired=False):
+async def send_signup_to_site(guild_config: GuildConfig, discord_id, message_id, status, user_data=None, force_expired=False):
+    """Send a signup update to the org container for this guild.
+
+    Uses per-guild portal endpoint + bot_secret from guild_config.
+    """
     payload = {
         'discord_id': discord_id,
         'message_id': str(message_id),
@@ -319,12 +320,12 @@ async def send_signup_to_site(discord_id, message_id, status, user_data=None, fo
         payload['user_data'] = user_data
 
     data = await api_client.api_post(
-        PORTAL_HOST, PORTAL_PORT, '/api/bot/event-signup',
-        payload=payload, secret=_REGISTER_SECRET, org_tag=bot_config.get_org_tag(),
+        guild_config.portal_host_internal, guild_config.portal_port_internal, '/api/bot/event-signup',
+        payload=payload, secret=guild_config.bot_secret, org_tag=guild_config.org_tag,
         timeout_total=10,
     )
     if data is None:
-        logging.error("Exception sending signup: network/timeout error")
+        logging.error(f"[{guild_config.slug}] Exception sending signup: network/timeout error")
     return data
 
 
@@ -535,7 +536,13 @@ class EventView(View):
             except Exception:
                 pass
 
-        res = await send_signup_to_site(interaction.user.id, msg.id, status, user_data)
+        # Derive guild config from the interaction's guild_id (works for persistent views across restarts)
+        gc = routing_manager.get(interaction.guild_id) if interaction.guild_id else None
+        if gc is None:
+            await interaction.followup.send("Errore: guild non gestita dal bot.", ephemeral=True)
+            return
+
+        res = await send_signup_to_site(gc, interaction.user.id, msg.id, status, user_data)
         
         if res and res.get('status') == 'ok':
             try:
@@ -550,165 +557,163 @@ class EventView(View):
             error_msg = res.get('message', 'Errore sconosciuto') if res else "Errore di comunicazione con il sito."
             await interaction.followup.send(f"Errore durante la registrazione: {error_msg}", ephemeral=True)
 
-async def fetch_event_channels():
-    global cached_event_channels, last_channel_fetch_time
-
+async def fetch_event_channels(guild_config: GuildConfig) -> list[str]:
+    """Fetch event channels for a specific guild from its org container."""
     data = await api_client.api_post(
-        PORTAL_HOST, PORTAL_PORT, '/api/bot/event-channels',
-        secret=_REGISTER_SECRET, org_tag=bot_config.get_org_tag(),
+        guild_config.portal_host_internal, guild_config.portal_port_internal, '/api/bot/event-channels',
+        secret=guild_config.bot_secret, org_tag=guild_config.org_tag,
         timeout_total=10,
     )
     if data and data.get('status') == 'ok':
-        cached_event_channels = data.get('channels', [])
-        last_channel_fetch_time = datetime.now()
-        logging.info(f"Updated event channels cache: {len(cached_event_channels)} channels found.")
+        channels = data.get('channels', [])
+        _guild_channel_cache[guild_config.guild_id] = {
+            'channels': channels,
+            'fetched_at': datetime.now(),
+        }
+        logging.info(f"[{guild_config.slug}] Updated event channels cache: {len(channels)} channels found.")
+        return channels
     elif data is not None:
-        logging.error(f"Error fetching channels: {data.get('http_status', 'unknown')}")
+        logging.error(f"[{guild_config.slug}] Error fetching channels: {data.get('http_status', 'unknown')}")
+    return []
 
-    return cached_event_channels
-
-# Cleanup task — default interval, updated via change_interval after config fetch
+# Cleanup task — iterates all managed guilds
 @tasks.loop(seconds=300)
 async def cleanup_expired_events_task():
+    """Scan all managed guilds for expired event messages and delete them."""
     try:
-        global cached_event_channels, last_channel_fetch_time
-        
         if not bot_instance or not bot_instance.is_ready():
             return
 
-        # Refresh cache if empty or older than 12 hours
-        should_refresh = False
-        if not cached_event_channels:
-            should_refresh = True
-        elif last_channel_fetch_time and (datetime.now() - last_channel_fetch_time > timedelta(hours=12)):
-            should_refresh = True
-            
-        if should_refresh:
-            await fetch_event_channels()
-        
-        channel_ids = cached_event_channels
-                
-        if not channel_ids:
-            if _DISCORD_EMBED_DEBUG:
-                logging.info("[CLEANUP] No event channels in cache.")
-            return
-
-        guild = bot_instance.guilds[0] if bot_instance.guilds else None
-        if not guild: return
-
-        if _DISCORD_EMBED_DEBUG:
-            logging.info(f"[CLEANUP] Starting cleanup loop. Channels in cache: {channel_ids}")
-
-        for cid in channel_ids:
+        for gc in routing_manager.all_guilds():
             try:
-                channel_id = int(cid)
-            except ValueError:
-                continue
-                
-            channel = guild.get_channel(channel_id)
-            if not channel:
-                if _DISCORD_EMBED_DEBUG:
-                    logging.warning(f"[CLEANUP] Channel ID {channel_id} found in cache but not reachable in guild.")
-                continue
-
-            if _DISCORD_EMBED_DEBUG:
-                logging.info(f"[CLEANUP] Scanning channel {channel.name} (ID: {channel_id}) for expired events (limit=50).")
-
-            # Iterate over history
-            try:
-                async for message in channel.history(limit=50):
-                    if message.author != bot_instance.user:
-                        continue
-                    
-                    if not message.embeds:
-                        continue
-                        
-                    embed = message.embeds[0]
-                    
-                    # Check if it is an event embed
-                    if not embed.title or not embed.title.startswith("📅"):
-                        continue
-                        
-                    # Try to get event ID from URL
-                    event_id = None
-                    if embed.url:
-                        parts = embed.url.split('/')
-                        if 'events' in parts:
-                            try:
-                                event_id = int(parts[-1])
-                            except ValueError:
-                                pass
-                    
-                    should_delete = False
-                    
-                    if event_id:
-                        try:
-                            event = await guild.fetch_scheduled_event(event_id)
-                            # Check status
-                            # Delete only if configured hours (default 24) passed since end_time
-                            if event.end_time:
-                                cleanup_delay = bot_config.get_event_cleanup_delay_hours()
-                                now_utc = datetime.now(timezone.utc)
-                                cleanup_threshold = event.end_time + timedelta(hours=cleanup_delay)
-                                
-                                if cleanup_threshold < now_utc:
-                                    should_delete = True
-                                    if _DISCORD_EMBED_DEBUG:
-                                        logging.info(f"[CLEANUP] Event {event_id} expired. End: {event.end_time}, Threshold: {cleanup_threshold} < Now: {now_utc}. DELETE.")
-                                else:
-                                    if _DISCORD_EMBED_DEBUG:
-                                        logging.info(f"[CLEANUP] Event {event_id} still valid. End: {event.end_time}, Threshold: {cleanup_threshold} > Now: {now_utc}. KEEP.")
-                            
-                            elif event.status in [discord.EventStatus.completed, discord.EventStatus.canceled]:
-                                 # If no end_time but completed/canceled, maybe we should delete? 
-                                 # But usually events have end_time. If not, let's assume we can delete if completed.
-                                 # But user asked for 24h delay. Without end_time we don't know when it ended.
-                                 # Let's stick to end_time check primarily.
-                                 should_delete = True
-                                 if _DISCORD_EMBED_DEBUG:
-                                     logging.info(f"[CLEANUP] Event {event_id} has no end_time but status is {event.status}. DELETE.")
-                        except discord.NotFound:
-                            # Event no longer exists
-                            should_delete = True
-                            if _DISCORD_EMBED_DEBUG:
-                                logging.info(f"[CLEANUP] Event {event_id} not found on Discord API (deleted). DELETE message.")
-                        except Exception as e:
-                            logging.error(f"Error fetching event {event_id}: {e}")
-                    
-                    if should_delete:
-                        try:
-                            await message.delete()
-                            logging.info(f"Deleted expired event message {message.id} for event {event_id}")
-                        except Exception as e:
-                            logging.error(f"Error deleting message {message.id}: {e}")
+                await _cleanup_guild(gc)
             except Exception as e:
-                logging.error(f"Error in cleanup_expired_events_task loop for channel {channel_id}: {e}")
+                logging.error(f"[{gc.slug}] Error in cleanup for guild {gc.guild_id}: {e}")
     except Exception as ie:
         logging.error(f"CRITICAL ERROR in cleanup_expired_events_task (task loop preserved): {ie}")
         traceback.print_exc()
 
+
+async def _cleanup_guild(gc: GuildConfig):
+    """Clean up expired event messages for a single guild."""
+    guild = bot_instance.get_guild(gc.guild_id)
+    if not guild:
+        return
+
+    # Per-guild channel cache
+    cache_entry = _guild_channel_cache.get(gc.guild_id)
+    should_refresh = False
+    if not cache_entry or not cache_entry.get('channels'):
+        should_refresh = True
+    elif cache_entry.get('fetched_at') and (datetime.now() - cache_entry['fetched_at'] > timedelta(hours=12)):
+        should_refresh = True
+
+    if should_refresh:
+        channels = await fetch_event_channels(gc)
+    else:
+        channels = cache_entry.get('channels', [])
+
+    if not channels:
+        if _DISCORD_EMBED_DEBUG:
+            logging.info(f"[{gc.slug}] [CLEANUP] No event channels in cache.")
+        return
+
+    if _DISCORD_EMBED_DEBUG:
+        logging.info(f"[{gc.slug}] [CLEANUP] Starting cleanup. Channels: {channels}")
+
+    for cid in channels:
+        try:
+            channel_id = int(cid)
+        except ValueError:
+            continue
+
+        channel = guild.get_channel(channel_id)
+        if not channel:
+            if _DISCORD_EMBED_DEBUG:
+                logging.warning(f"[{gc.slug}] [CLEANUP] Channel ID {channel_id} not reachable in guild.")
+            continue
+
+        if _DISCORD_EMBED_DEBUG:
+            logging.info(f"[{gc.slug}] [CLEANUP] Scanning channel {channel.name} (ID: {channel_id}) for expired events.")
+
+        try:
+            async for message in channel.history(limit=50):
+                if message.author != bot_instance.user:
+                    continue
+                if not message.embeds:
+                    continue
+
+                embed = message.embeds[0]
+                if not embed.title or not embed.title.startswith("📅"):
+                    continue
+
+                event_id = None
+                if embed.url:
+                    parts = embed.url.split('/')
+                    if 'events' in parts:
+                        try:
+                            event_id = int(parts[-1])
+                        except ValueError:
+                            pass
+
+                should_delete = False
+
+                if event_id:
+                    try:
+                        event = await guild.fetch_scheduled_event(event_id)
+                        if event.end_time:
+                            cleanup_delay = gc.event_cleanup_delay_hours
+                            now_utc = datetime.now(timezone.utc)
+                            cleanup_threshold = event.end_time + timedelta(hours=cleanup_delay)
+
+                            if cleanup_threshold < now_utc:
+                                should_delete = True
+                                if _DISCORD_EMBED_DEBUG:
+                                    logging.info(f"[{gc.slug}] [CLEANUP] Event {event_id} expired. DELETE.")
+                            else:
+                                if _DISCORD_EMBED_DEBUG:
+                                    logging.info(f"[{gc.slug}] [CLEANUP] Event {event_id} still valid. KEEP.")
+                        elif event.status in [discord.EventStatus.completed, discord.EventStatus.canceled]:
+                            should_delete = True
+                            if _DISCORD_EMBED_DEBUG:
+                                logging.info(f"[{gc.slug}] [CLEANUP] Event {event_id} no end_time, status {event.status}. DELETE.")
+                    except discord.NotFound:
+                        should_delete = True
+                        if _DISCORD_EMBED_DEBUG:
+                            logging.info(f"[{gc.slug}] [CLEANUP] Event {event_id} not found on Discord. DELETE message.")
+                    except Exception as e:
+                        logging.error(f"[{gc.slug}] Error fetching event {event_id}: {e}")
+
+                if should_delete:
+                    try:
+                        await message.delete()
+                        logging.info(f"[{gc.slug}] Deleted expired event message {message.id} for event {event_id}")
+                    except Exception as e:
+                        logging.error(f"[{gc.slug}] Error deleting message {message.id}: {e}")
+        except Exception as e:
+            logging.error(f"[{gc.slug}] Error in cleanup loop for channel {channel_id}: {e}")
+
 def setup(bot):
     # Register the view with all buttons enabled so listeners correctly hook to all custom_ids
     bot.add_view(EventView(allow_join=True, allow_maybe=True, allow_decline=True, allow_remove=True))
-    
+
     @bot.event
     async def on_resumed():
-        global last_channel_fetch_time
+        global _guild_channel_cache
         logging.info("Shard resumed: invalidating event channels cache.")
-        last_channel_fetch_time = None
-    
+        _guild_channel_cache.clear()
+
     if not cleanup_expired_events_task.is_running():
-        # Apply configured cleanup interval from site config
-        cleanup_expired_events_task.change_interval(seconds=bot_config.get_events_cleanup_interval())
         cleanup_expired_events_task.start()
 
 async def create_scheduled_event(request):
     if not bot_instance:
         return web.json_response({'error': 'Bot not initialized'}, status=500)
-        
+
     try:
         data = await request.json()
-        guild = bot_instance.guilds[0] if bot_instance.guilds else None
+        gc: GuildConfig = request['guild_config']
+        guild = bot_instance.get_guild(gc.guild_id)
         if not guild:
             return web.json_response({'error': 'Guild not found'}, status=404)
 
@@ -871,14 +876,15 @@ async def create_scheduled_event(request):
 async def edit_scheduled_event(request):
     if not bot_instance:
         return web.json_response({'error': 'Bot not initialized'}, status=500)
-        
+
     try:
         data = await request.json()
         discord_event_id = data.get('discord_event_id')
         if not discord_event_id:
             return web.json_response({'error': 'Missing discord_event_id'}, status=400)
-            
-        guild = bot_instance.guilds[0] if bot_instance.guilds else None
+
+        gc: GuildConfig = request['guild_config']
+        guild = bot_instance.get_guild(gc.guild_id)
         if not guild:
             return web.json_response({'error': 'Guild not found'}, status=404)
 
@@ -1073,7 +1079,8 @@ async def edit_scheduled_event(request):
 
 async def get_channels(request):
     if not bot_instance: return web.json_response({'error': 'Bot not initialized'}, status=500)
-    guild = bot_instance.guilds[0] if bot_instance.guilds else None
+    gc: GuildConfig = request['guild_config']
+    guild = bot_instance.get_guild(gc.guild_id)
     if not guild: return web.json_response([], status=200)
     channels = []
     for ch in guild.voice_channels: channels.append({'id': str(ch.id), 'name': ch.name, 'type': 'voice'})
@@ -1125,7 +1132,8 @@ async def refresh_event(request):
     if not bot_instance: return web.json_response({'error': 'Bot not initialized'}, status=500)
     try:
         data = await request.json()
-        guild = bot_instance.guilds[0] if bot_instance.guilds else None
+        gc: GuildConfig = request['guild_config']
+        guild = bot_instance.get_guild(gc.guild_id)
         if not guild: return web.json_response({'error': 'Guild not found'}, status=404)
         
         success, msg = await update_event_message_internal(guild, data)
@@ -1145,8 +1153,9 @@ async def delete_event(request):
         discord_event_id = data.get('discord_event_id')
         discord_message_id = data.get('discord_message_id')
         discord_channel_id = data.get('discord_channel_id')
-        
-        guild = bot_instance.guilds[0] if bot_instance.guilds else None
+
+        gc: GuildConfig = request['guild_config']
+        guild = bot_instance.get_guild(gc.guild_id)
         if not guild: return web.json_response({'error': 'Guild not found'}, status=404)
         
         # Delete Scheduled Event

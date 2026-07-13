@@ -1,0 +1,127 @@
+"""
+GuildRoutingManager — central multi-tenant routing table for the bot.
+
+Holds a dict[guild_id → GuildConfig] fetched from the portal Registry API.
+Provides lookups by guild_id (for Discord events) and by bot_secret (for inbound HTTP auth).
+
+Module-level singleton: `routing_manager = GuildRoutingManager()`
+"""
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+import registry_client
+from guild_config import GuildConfig
+
+
+class GuildRoutingManager:
+    """Manages the per-guild routing table with full data isolation."""
+
+    def __init__(self):
+        self._guilds: dict[int, GuildConfig] = {}
+        self._secret_index: dict[str, GuildConfig] = {}  # bot_secret → GuildConfig (for inbound auth)
+
+    async def refresh(self, registry_url: str, registry_key: str) -> int:
+        """Fetch the full routing table from the portal registry.
+
+        Replaces all entries. Returns the number of guilds loaded.
+        """
+        data = await registry_client.fetch_routing(registry_url, registry_key)
+        if data is None:
+            logging.error("❌ Failed to fetch routing table from registry")
+            return len(self._guilds)  # Keep existing entries on failure
+
+        new_guilds: dict[int, GuildConfig] = {}
+        new_secret_index: dict[str, GuildConfig] = {}
+
+        for guild_id_str, entry in data.items():
+            try:
+                gc = GuildConfig.from_registry_entry(guild_id_str, entry)
+                new_guilds[gc.guild_id] = gc
+                if gc.bot_secret:
+                    new_secret_index[gc.bot_secret] = gc
+            except Exception as e:
+                logging.error(f"❌ Error parsing routing entry for guild {guild_id_str}: {e}")
+
+        old_count = len(self._guilds)
+        self._guilds = new_guilds
+        self._secret_index = new_secret_index
+
+        added = set(new_guilds.keys()) - set(old_count and self._guilds.keys() or set())
+        # Note: on first load, all are "new"
+        if old_count == 0:
+            added = set(new_guilds.keys())
+
+        logging.info(f"✅ Routing table loaded: {len(self._guilds)} guild(s)"
+                     f"{f' (new: {len(added)})' if added else ''}")
+        for gc in self._guilds.values():
+            logging.info(f"   → Guild {gc.guild_id} ({gc.slug}) → {gc.site_url}")
+
+        return len(self._guilds)
+
+    async def fetch_single(self, registry_url: str, registry_key: str, guild_id: int) -> bool:
+        """Fetch a single org from the registry and add/update it.
+
+        Returns True if the guild was found and added, False otherwise.
+        """
+        data = await registry_client.fetch_org(registry_url, registry_key, guild_id)
+        if data is None:
+            return False
+
+        try:
+            # Build entry in routing-table format
+            entry = {
+                'slug': data.get('slug', ''),
+                'site_url': data.get('site_url', ''),
+                'bot_secret': data.get('bot_secret', ''),
+                'internal_host': data.get('internal_host'),
+                'config': data.get('config') or {},
+            }
+            gc = GuildConfig.from_registry_entry(str(guild_id), entry)
+            self._guilds[gc.guild_id] = gc
+            if gc.bot_secret:
+                self._secret_index[gc.bot_secret] = gc
+            logging.info(f"✅ Fetched single guild {gc.guild_id} ({gc.slug}) → {gc.site_url}")
+            return True
+        except Exception as e:
+            logging.error(f"❌ Error parsing single org data for guild {guild_id}: {e}")
+            return False
+
+    def get(self, guild_id: int) -> GuildConfig | None:
+        """Look up a GuildConfig by Discord guild_id."""
+        return self._guilds.get(guild_id)
+
+    def get_by_secret(self, bot_secret: str) -> GuildConfig | None:
+        """Reverse-lookup a GuildConfig by its bot_secret.
+
+        Used for inbound HTTP auth: the caller sends X-BOT-SECRET,
+        we find which guild they belong to.
+        """
+        return self._secret_index.get(bot_secret)
+
+    def all_guilds(self) -> list[GuildConfig]:
+        """Return all registered guild configs."""
+        return list(self._guilds.values())
+
+    def guild_ids(self) -> list[int]:
+        """Return all registered guild IDs."""
+        return list(self._guilds.keys())
+
+    def remove(self, guild_id: int) -> None:
+        """Remove a guild from the routing table (on_guild_remove)."""
+        gc = self._guilds.pop(guild_id, None)
+        if gc and gc.bot_secret:
+            self._secret_index.pop(gc.bot_secret, None)
+        if gc:
+            logging.info(f"🗑️ Removed guild {guild_id} ({gc.slug}) from routing table")
+
+    def __len__(self) -> int:
+        return len(self._guilds)
+
+    def __contains__(self, guild_id: int) -> bool:
+        return guild_id in self._guilds
+
+
+# Module-level singleton
+routing_manager = GuildRoutingManager()

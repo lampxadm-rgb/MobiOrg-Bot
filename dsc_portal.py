@@ -59,17 +59,42 @@ def setup_logging():
 
 setup_logging()
 
-# Importa modulo eventi
+# Import multi-tenant modules
 import events
 import test
 import presences
-import bot_config
+from guild_routing import routing_manager
+from guild_config import GuildConfig
+from bot_middleware import auth_middleware
+import registry_client
 
+# ── Environment variables ──────────────────────────────────────────────
 TOKEN = os.getenv('DISCORD_TOKEN')
-PORTAL_HOST = os.getenv('PORTAL_HOST', '127.0.0.1')
-PORTAL_PORT = int(os.getenv('PORTAL_PORT'))
+BOT_HOST = os.getenv('BOT_HOST', '127.0.0.1')
+try:
+    BOT_PORT = int(os.getenv('BOT_PORT', '8081'))
+except (TypeError, ValueError):
+    BOT_PORT = 8081
 
-REGISTER_SECRET = os.getenv('REGISTER_SECRET')
+# Registry API configuration (multi-tenant)
+REGISTRY_URL = os.getenv('REGISTRY_URL', '').rstrip('/')
+REGISTRY_API_KEY = os.getenv('REGISTRY_API_KEY', '')
+APP_ENV = os.getenv('APP_ENV', 'production')
+
+# Portal→Bot auth (for /portal/* endpoints)
+PORTAL_BOT_SECRET = os.getenv('PORTAL_BOT_SECRET', '')
+
+# Dev fallback: legacy single-org env vars (used only when REGISTRY_URL is not set)
+_LEGACY_PORTAL_HOST = os.getenv('PORTAL_HOST', '127.0.0.1')
+try:
+    _LEGACY_PORTAL_PORT = int(os.getenv('PORTAL_PORT', '81'))
+except (TypeError, ValueError):
+    _LEGACY_PORTAL_PORT = 81
+_LEGACY_REGISTER_SECRET = os.getenv('REGISTER_SECRET', '')
+_LEGACY_ORG_TAG = os.getenv('ORG_TAG', 'DSC')
+
+# Routing refresh interval (seconds)
+ROUTING_REFRESH_INTERVAL = int(os.getenv('ROUTING_REFRESH_INTERVAL', '300'))  # 5 min default
 
 # Abilita gli intents necessari per leggere i membri
 intents = discord.Intents.default()
@@ -85,52 +110,238 @@ presence_monitor = presences.setup(client)
 
 events.bot_instance = client
 
-#### GESTIRE LE DISCONNESSIONI DEL BOT E IL RIAVVIO DEL WEBSERVER ####
 
-async def get_members(guild_id: int | None = None):
-    """Recupera e normalizza la lista dei membri da un guild.
-    Se `guild_id` è None, usa il primo guild presente nel bot.
-    Restituisce lista di dict con campi: id, name, display_name, discriminator, bot.
+# ── Multi-tenant helper: get guild config from guild_id ────────────────
+
+def get_guild_config(guild_id: int) -> GuildConfig | None:
+    """Look up GuildConfig for a Discord guild_id. Returns None if guild is not managed."""
+    return routing_manager.get(guild_id)
+
+
+# ── Routing table management ───────────────────────────────────────────
+
+async def refresh_routing():
+    """Refresh the routing table from the portal registry."""
+    if REGISTRY_URL and REGISTRY_API_KEY:
+        await routing_manager.refresh(REGISTRY_URL, REGISTRY_API_KEY)
+    else:
+        logging.warning("⚠️ REGISTRY_URL/REGISTRY_API_KEY not set — no routing table to refresh")
+
+
+async def routing_refresh_task():
+    """Background task: periodically refresh the routing table."""
+    await client.wait_until_ready()
+    while not client.is_closed():
+        await asyncio.sleep(ROUTING_REFRESH_INTERVAL)
+        try:
+            await refresh_routing()
+        except Exception as e:
+            logging.error(f"Error in routing refresh task: {e}")
+
+
+async def init_routing_table():
+    """Initialize the routing table at startup.
+
+    Production: fetch from registry API.
+    Dev fallback: if REGISTRY_URL not set, build a single-entry table from legacy env vars
+    by fetching /api/bot/config from the legacy portal.
     """
+    if REGISTRY_URL and REGISTRY_API_KEY:
+        logging.info(f"↻ Fetching routing table from registry: {REGISTRY_URL}")
+        count = await routing_manager.refresh(REGISTRY_URL, REGISTRY_API_KEY)
+        if count == 0:
+            logging.warning("⚠️ Routing table is empty — no active orgs registered in portal")
+        return count
+    else:
+        # Dev fallback: build a single-entry routing table from legacy env vars
+        logging.warning("⚠️ REGISTRY_URL not set — using legacy single-org mode (dev fallback)")
+        logging.warning(f"   Legacy portal: {_LEGACY_PORTAL_HOST}:{_LEGACY_PORTAL_PORT}")
+
+        # Fetch config from the legacy portal to build a GuildConfig
+        data = await api_client.api_get(
+            _LEGACY_PORTAL_HOST, _LEGACY_PORTAL_PORT, '/api/bot/config',
+            secret=_LEGACY_REGISTER_SECRET, org_tag=_LEGACY_ORG_TAG, timeout_total=10,
+        )
+
+        config = {}
+        if data:
+            if data.get('verification_role_id'):
+                config['verification_role_id'] = str(data['verification_role_id'])
+            if data.get('presence_voice_channels') is not None:
+                config['presence_voice_channels'] = [str(ch) for ch in data['presence_voice_channels']]
+            if data.get('org_tag'):
+                config['org_tag'] = str(data['org_tag'])
+            # NOTE: site_url from the API is the PUBLIC url (e.g. https://dsc.mywire.org).
+            # In dev fallback, the bot must call the LOCAL site (127.0.0.1:81), not the public URL.
+            # So we DO NOT store the public site_url in config — we force the legacy host/port.
+            config['event_presence'] = float(data.get('event_presence', 50.0))
+            config['event_check_interval'] = int(data.get('event_check_interval', 60))
+            config['events_cleanup_interval'] = int(data.get('events_cleanup_interval', 300))
+            config['event_cleanup_delay_hours'] = float(data.get('event_cleanup_delay_hours', 24.0))
+        else:
+            logging.error("❌ Failed to fetch config from legacy portal in dev fallback")
+
+        # In dev fallback, always use the legacy host/port for API calls.
+        # The public site_url is only for DM messages (password links etc.) —
+        # store it separately in config['site_url'] for gc.site_url (used in DMs),
+        # but the API calls use portal_host_internal/portal_port_internal which derive
+        # from site_url. So we set site_url to the LOCAL endpoint here.
+        public_site_url = str(data.get('site_url', '')) if data else ''
+        site_url = f"http://{_LEGACY_PORTAL_HOST}:{_LEGACY_PORTAL_PORT}"
+        # Keep public_site_url for DM messages (gc.site_url is used in !registrami DMs)
+        if public_site_url:
+            config['_public_site_url'] = public_site_url
+
+        # Use the first guild the bot is in (or 0 if none yet)
+        guild_id = 0
+        if client.guilds:
+            guild_id = client.guilds[0].id
+
+        gc = GuildConfig(
+            guild_id=guild_id,
+            slug='dev',
+            site_url=site_url,
+            bot_secret=_LEGACY_REGISTER_SECRET,
+            internal_host=None,  # Dev: no IP validation
+            config=config,
+        )
+        routing_manager._guilds[gc.guild_id] = gc
+        if gc.bot_secret:
+            routing_manager._secret_index[gc.bot_secret] = gc
+
+        logging.info(f"✅ Dev fallback: single guild configured (guild_id={guild_id})")
+        return 1
+
+
+# ── Member/Role sync functions (per-guild) ─────────────────────────────
+
+async def lock_user_on_site(guild_config: GuildConfig, discord_id: int, reason: str = "removed"):
+    """Invia richiesta al sito per bloccare un utente e terminare la sua sessione"""
+    payload = {
+        'discord_id': discord_id,
+        'reason': reason
+    }
+
+    data = await api_client.api_post(
+        guild_config.portal_host_internal, guild_config.portal_port_internal, '/api/bot/user',
+        payload=payload, secret=guild_config.bot_secret, org_tag=guild_config.org_tag,
+        timeout_total=10, timeout_connect=5, timeout_read=5,
+    )
+
+    if data is None:
+        logging.error(f"❌ [{guild_config.slug}] Errore comunicazione con sito per blocco utente {discord_id}: network/timeout")
+        return False
+    if data.get('locked'):
+        logging.info(f"✅ [{guild_config.slug}] Utente {discord_id} bloccato sul sito: {reason}")
+        return True
+    if data.get('http_status') and data.get('http_status') != 200:
+        logging.warning(f"⚠️ [{guild_config.slug}] Errore blocco utente {discord_id}: HTTP {data.get('http_status')}")
+    return True
+
+
+async def sync_user_on_site(guild_config: GuildConfig, member: discord.Member):
+    """Sincronizza i ruoli Discord di un utente sul sito"""
+    roles = []
+    for role in member.roles:
+        if role.name == '@everyone':
+            continue
+        roles.append({'id': role.id, 'name': role.name})
+
+    # Owner Bypass
+    if member.id == member.guild.owner_id:
+        roles.append({'id': 'DISCORD_OWNER', 'name': 'Discord Owner'})
+
+    payload = {
+        'discord_id': member.id,
+        'name': member.name,
+        'display_name': member.display_name,
+        'nick': member.nick,
+        'roles': roles
+    }
+
+    data = await api_client.api_post(
+        guild_config.portal_host_internal, guild_config.portal_port_internal, '/api/bot/user',
+        payload=payload, secret=guild_config.bot_secret, org_tag=guild_config.org_tag,
+        timeout_total=10, timeout_connect=5, timeout_read=5,
+    )
+
+    if data is None:
+        logging.error(f"❌ [{guild_config.slug}] Errore comunicazione con sito per sincronizzazione ruoli {member.id}: network/timeout")
+        return False
+    if data.get('updated'):
+        logging.info(f"✅ [{guild_config.slug}] Ruoli sincronizzati per {member.name} ({member.id}): {len(roles)} ruoli")
+    elif data.get('http_status') and data.get('http_status') != 200:
+        logging.warning(f"⚠️ [{guild_config.slug}] Errore sincronizzazione ruoli {member.id}: HTTP {data.get('http_status')}")
+    return True
+
+
+async def sync_all_roles(guild_config: GuildConfig, guild: discord.Guild):
+    """Sincronizza tutti i ruoli del server con il database"""
+    # Raccogli tutti i ruoli tranne @everyone e i ruoli gestiti da integrazioni
+    roles_data = []
+    for role in guild.roles:
+        if role.name == '@everyone':
+            continue
+        if role.managed:
+            continue
+        roles_data.append({
+            'id': str(role.id),
+            'name': role.name
+        })
+
+    payload = {'roles': roles_data}
+
+    data = await api_client.api_post(
+        guild_config.portal_host_internal, guild_config.portal_port_internal, '/api/bot/sync-roles',
+        payload=payload, secret=guild_config.bot_secret, org_tag=guild_config.org_tag,
+        timeout_total=10, timeout_connect=5, timeout_read=5,
+    )
+
+    if data is None:
+        logging.error(f"❌ [{guild_config.slug}] Errore comunicazione con sito per sincronizzazione ruoli: network/timeout")
+        return False
+    if data.get('http_status') and data.get('http_status') != 200:
+        logging.warning(f"⚠️ [{guild_config.slug}] Errore sincronizzazione ruoli {guild.name}: HTTP {data.get('http_status')}")
+        return False
+    logging.info(f"✅ [{guild_config.slug}] Ruoli sincronizzati per {guild.name}: {data.get('message', '')}")
+    return True
+
+
+# ── HTTP Server ────────────────────────────────────────────────────────
+
+async def get_members(guild_config: GuildConfig):
+    """Recupera e normalizza la lista dei membri dal guild specificato in guild_config."""
     if not client.is_ready():
         return []
 
-    guild = None
-    if guild_id:
-        guild = client.get_guild(int(guild_id))
-
+    guild = client.get_guild(guild_config.guild_id)
     if guild is None:
-        guilds = client.guilds
-        if not guilds:
-            return []
-        guild = guilds[0]
+        return []
 
     members = []
-    # fetch_members è un iterator asincrono che permette di ottenere tutti i membri
     try:
         async for member in guild.fetch_members(limit=None):
             if member.bot:
-                continue  # Ignora i bot
+                continue
             members.append({
                 'id': member.id,
                 'name': member.name,
                 'display_name': member.display_name,
-                'nick': member.nick,  # Soprannome sul server (se impostato)
+                'nick': member.nick,
                 'discriminator': member.discriminator,
                 'bot': member.bot,
                 'is_owner': member.id == member.guild.owner_id,
                 'roles': [{'id': role.id, 'name': role.name} for role in member.roles if role.name != '@everyone'],
             })
     except Exception:
-        # In caso di errori, prova a usare la cache dei membri
         for member in guild.members:
             if member.bot:
-                continue  # Ignora i bot
+                continue
             members.append({
                 'id': member.id,
                 'name': member.name,
                 'display_name': member.display_name,
-                'nick': member.nick,  # Soprannome sul server (se impostato)
+                'nick': member.nick,
                 'discriminator': member.discriminator,
                 'bot': member.bot,
                 'is_owner': member.id == member.guild.owner_id,
@@ -141,33 +352,60 @@ async def get_members(guild_id: int | None = None):
 
 
 async def start_webserver():
-    app = web.Application()
+    app = web.Application(middlewares=[auth_middleware])
 
-    async def members_handler(request):
-        # route: /members?guild_id=123
-        gid = request.query.get('guild_id')
+    # Store portal secret for portal-exclusive endpoints
+    app['portal_bot_secret'] = PORTAL_BOT_SECRET
+
+    # ── Healthcheck (no auth, exempt in middleware) ──
+    async def status_handler(request):
+        guild_count = len(routing_manager)
+        return web.json_response({
+            'status': 'ok',
+            'guilds': guild_count,
+            'ready': client.is_ready(),
+        })
+
+    # ── Portal-exclusive endpoints (X-PORTAL-SECRET auth) ──
+    async def portal_status_handler(request):
+        return web.json_response({
+            'status': 'ok',
+            'guilds': [
+                {
+                    'guild_id': str(gc.guild_id),
+                    'slug': gc.slug,
+                    'site_url': gc.site_url,
+                }
+                for gc in routing_manager.all_guilds()
+            ],
+            'ready': client.is_ready(),
+        })
+
+    async def portal_reload_routing_handler(request):
         try:
-            gid_val = int(gid) if gid else None
-        except Exception:
-            return web.json_response({'error': 'invalid guild_id'}, status=400)
+            await refresh_routing()
+            return web.json_response({'success': True, 'guilds': len(routing_manager)})
+        except Exception as e:
+            return web.json_response({'success': False, 'error': str(e)}, status=500)
 
-        members = await get_members(gid_val)
+    # ── Members endpoints (org auth via middleware) ──
+    async def members_handler(request):
+        guild_config: GuildConfig = request['guild_config']
+        members = await get_members(guild_config)
         return web.json_response(members)
 
     async def member_handler(request):
+        guild_config: GuildConfig = request['guild_config']
         user_id = request.match_info.get('user_id')
-        gid = request.query.get('guild_id')
         try:
             uid = int(user_id)
-            gid_val = int(gid) if gid else None
         except ValueError:
             return web.json_response({'error': 'Invalid ID format'}, status=400)
 
         if not client.is_ready():
             return web.json_response({'error': 'Bot not ready'}, status=503)
 
-        guild = client.get_guild(gid_val) if gid_val else (client.guilds[0] if client.guilds else None)
-        
+        guild = client.get_guild(guild_config.guild_id)
         if not guild:
             return web.json_response({'error': 'Guild not found'}, status=404)
 
@@ -178,7 +416,7 @@ async def start_webserver():
             except discord.NotFound:
                 return web.json_response({'error': 'Member not found'}, status=404)
             except discord.HTTPException:
-                 return web.json_response({'error': 'Discord API error'}, status=500)
+                return web.json_response({'error': 'Discord API error'}, status=500)
 
         filtered_roles = []
         for role in member.roles:
@@ -200,10 +438,14 @@ async def start_webserver():
         }
         return web.json_response(data)
 
+    # Register routes
+    app.add_routes([web.get('/status', status_handler)])
+    app.add_routes([web.get('/portal/status', portal_status_handler)])
+    app.add_routes([web.post('/portal/reload-routing', portal_reload_routing_handler)])
     app.add_routes([web.get('/members', members_handler)])
     app.add_routes([web.get('/members/{user_id}', member_handler)])
 
-    # Event routes
+    # Event routes (auth via middleware, guild_config attached)
     app.router.add_post('/create-event', events.create_scheduled_event)
     app.router.add_post('/edit-event', events.edit_scheduled_event)
     app.router.add_post('/refresh-event', events.refresh_event)
@@ -212,115 +454,20 @@ async def start_webserver():
 
     runner = web.AppRunner(app)
     await runner.setup()
-    
-    bot_host = os.getenv('BOT_HOST', '127.0.0.1')
-    try:
-        bot_port = int(os.getenv('BOT_PORT'))
-    except Exception:
-        logging.warning('⚠️ BOT_PORT not configured')
+
     site = None
     try:
-        site = web.TCPSite(runner, bot_host, bot_port)
+        site = web.TCPSite(runner, BOT_HOST, BOT_PORT)
         await site.start()
-        logging.info(f'✅ Web server running on http://{bot_host}:{bot_port}')
+        logging.info(f'✅ Web server running on http://{BOT_HOST}:{BOT_PORT}')
     except OSError as e:
-        logging.error(f'❌ Error starting webserver on {bot_host}:{bot_port}: {e}')
-    
+        logging.error(f'❌ Error starting webserver on {BOT_HOST}:{BOT_PORT}: {e}')
+
     if site is None:
         logging.error('❌ Cannot start the webserver.')
 
 
-async def lock_user_on_site(discord_id: int, reason: str = "removed"):
-    """Invia richiesta al sito per bloccare un utente e terminare la sua sessione"""
-    payload = {
-        'discord_id': discord_id,
-        'reason': reason
-    }
-
-    data = await api_client.api_post(
-        PORTAL_HOST, PORTAL_PORT, '/api/bot/user',
-        payload=payload, secret=REGISTER_SECRET, org_tag=bot_config.get_org_tag(),
-        timeout_total=10, timeout_connect=5, timeout_read=5,
-    )
-
-    if data is None:
-        logging.error(f"❌ Errore comunicazione con sito per blocco utente {discord_id}: network/timeout")
-        return False
-    if data.get('locked'):
-        logging.info(f"✅ Utente {discord_id} bloccato sul sito: {reason}")
-        return True
-    if data.get('http_status') and data.get('http_status') != 200:
-        logging.warning(f"⚠️ Errore blocco utente {discord_id}: HTTP {data.get('http_status')}")
-    return True
-
-
-async def sync_user_on_site(member: discord.Member):
-    """Sincronizza i ruoli Discord di un utente sul sito usando l'endpoint di lock (che gestisce anche i ruoli)"""
-    roles = []
-    for role in member.roles:
-        if role.name == '@everyone':
-            continue
-        roles.append({'id': role.id, 'name': role.name})
-
-    # Owner Bypass
-    if member.id == member.guild.owner_id:
-        roles.append({'id': 'DISCORD_OWNER', 'name': 'Discord Owner'})
-
-    payload = {
-        'discord_id': member.id,
-        'name': member.name,
-        'display_name': member.display_name,
-        'nick': member.nick,
-        'roles': roles
-    }
-
-    data = await api_client.api_post(
-        PORTAL_HOST, PORTAL_PORT, '/api/bot/user',
-        payload=payload, secret=REGISTER_SECRET, org_tag=bot_config.get_org_tag(),
-        timeout_total=10, timeout_connect=5, timeout_read=5,
-    )
-
-    if data is None:
-        logging.error(f"❌ Errore comunicazione con sito per sincronizzazione ruoli {member.id}: network/timeout")
-        return False
-    if data.get('updated'):
-        logging.info(f"✅ Ruoli sincronizzati per {member.name} ({member.id}): {len(roles)} ruoli")
-    elif data.get('http_status') and data.get('http_status') != 200:
-        logging.warning(f"⚠️ Errore sincronizzazione ruoli {member.id}: HTTP {data.get('http_status')}")
-    return True
-
-
-async def sync_all_roles(guild: discord.Guild):
-    """Sincronizza tutti i ruoli del server con il database"""
-    # Raccogli tutti i ruoli tranne @everyone e i ruoli gestiti da integrazioni
-    roles_data = []
-    for role in guild.roles:
-        if role.name == '@everyone':
-            continue
-        if role.managed:
-            continue
-        roles_data.append({
-            'id': str(role.id),
-            'name': role.name
-        })
-
-    payload = {'roles': roles_data}
-
-    data = await api_client.api_post(
-        PORTAL_HOST, PORTAL_PORT, '/api/bot/sync-roles',
-        payload=payload, secret=REGISTER_SECRET, org_tag=bot_config.get_org_tag(),
-        timeout_total=10, timeout_connect=5, timeout_read=5,
-    )
-
-    if data is None:
-        logging.error(f"❌ Errore comunicazione con sito per sincronizzazione ruoli: network/timeout")
-        return False
-    if data.get('http_status') and data.get('http_status') != 200:
-        logging.warning(f"⚠️ Errore sincronizzazione ruoli {guild.name}: HTTP {data.get('http_status')}")
-        return False
-    logging.info(f"✅ Ruoli sincronizzati per {guild.name}: {data.get('message', '')}")
-    return True
-
+# ── Discord Event Handlers ─────────────────────────────────────────────
 
 # Variabile globale per tracciare se il setup iniziale è stato fatto
 _initial_setup_done = False
@@ -329,90 +476,158 @@ _initial_setup_done = False
 async def on_ready():
     global _initial_setup_done
     logging.info(f'collegato come {client.user}')
-    
-    if not _initial_setup_done:
-        # Load Config
-        try:
-            logging.info("↻ Updating Bot Configuration from Site...")
-            await bot_config.update_config(PORTAL_HOST, PORTAL_PORT, REGISTER_SECRET)
-        except Exception as e:
-            logging.error(f"Failed to update config: {e}")
 
+    if not _initial_setup_done:
+        # 1. Fetch routing table from portal registry
+        try:
+            logging.info("↻ Initializing routing table...")
+            await init_routing_table()
+        except Exception as e:
+            logging.error(f"Failed to initialize routing table: {e}")
+
+        # 2. For each guild the bot is in, verify routing entry exists
+        for guild in client.guilds:
+            gc = routing_manager.get(guild.id)
+            if gc is None:
+                # Guild not in routing table — try to fetch it individually
+                logging.warning(f"⚠️ Guild {guild.id} ({guild.name}) not in routing table — attempting single fetch...")
+                if REGISTRY_URL and REGISTRY_API_KEY:
+                    found = await routing_manager.fetch_single(REGISTRY_URL, REGISTRY_API_KEY, guild.id)
+                    if not found:
+                        logging.warning(f"⚠️ Guild {guild.id} ({guild.name}) not registered in portal — skipping")
+                        continue
+                else:
+                    logging.warning(f"⚠️ No registry configured — skipping guild {guild.id}")
+                    continue
+
+            # Sync roles for this guild
+            gc = routing_manager.get(guild.id)
+            if gc:
+                client.loop.create_task(sync_all_roles(gc, guild))
+
+        # 3. Setup events (persistent views + cleanup task)
         try:
             events.setup(client)
             logging.info("✅ Eventi configurati")
         except Exception as e:
             logging.error(f"Errore setup eventi: {e}")
-        
+
+        # 4. Start presence monitoring
         try:
             presence_monitor.start()
             logging.info("✅ Monitoraggio presenze avviato")
         except Exception as e:
             logging.error(f"❌ Errore avvio monitoraggio presenze: {e}")
 
-        # Sincronizza i ruoli per tutti i server
-        for guild in client.guilds:
-            client.loop.create_task(sync_all_roles(guild))
-
-        # Avvia il webserver in background collegato al loop del client
+        # 5. Start webserver
         try:
             client.loop.create_task(start_webserver())
         except Exception as e:
             logging.error(f'⚠️ Errore avvio webserver: {e}. Il bot continuerà senza webserver.')
 
+        # 6. Start routing refresh background task
+        if REGISTRY_URL and REGISTRY_API_KEY:
+            client.loop.create_task(routing_refresh_task())
+            logging.info(f"✅ Routing refresh task started (every {ROUTING_REFRESH_INTERVAL}s)")
+
         _initial_setup_done = True
         logging.info("🚀 Setup iniziale completato")
     else:
-        logging.info("🔄 Reconnected (Full Session). Setup skipped as already initialized.")
+        logging.info("🔄 Reconnected. Refreshing routing table...")
+        try:
+            await refresh_routing()
+        except Exception as e:
+            logging.error(f"Error refreshing routing on reconnect: {e}")
+
+
+@client.event
+async def on_guild_join(guild: discord.Guild):
+    """Event: bot added to a new guild — fetch routing from registry."""
+    logging.info(f"🆕 Joined guild {guild.id} ({guild.name})")
+    if REGISTRY_URL and REGISTRY_API_KEY:
+        found = await routing_manager.fetch_single(REGISTRY_URL, REGISTRY_API_KEY, guild.id)
+        if found:
+            gc = routing_manager.get(guild.id)
+            if gc:
+                logging.info(f"✅ Guild {guild.id} registered in portal as '{gc.slug}'")
+                await sync_all_roles(gc, guild)
+        else:
+            logging.warning(f"⚠️ Guild {guild.id} ({guild.name}) not registered in portal yet")
+    else:
+        logging.warning("⚠️ No registry configured — cannot fetch routing for new guild")
+
+
+@client.event
+async def on_guild_remove(guild: discord.Guild):
+    """Event: bot removed from a guild — remove from routing table."""
+    logging.info(f"👋 Removed from guild {guild.id} ({guild.name})")
+    routing_manager.remove(guild.id)
 
 
 @client.event
 async def on_member_remove(member: discord.Member):
     """Evento: un membro lascia il server o viene kickato"""
-    logging.info(f"👋 {member.name} ({member.id}) ha lasciato il server {member.guild.name}")
-    await lock_user_on_site(member.id, "left_server")
+    gc = get_guild_config(member.guild.id)
+    if gc is None:
+        return  # Guild not managed
+    logging.info(f"👋 [{gc.slug}] {member.name} ({member.id}) ha lasciato il server {member.guild.name}")
+    await lock_user_on_site(gc, member.id, "left_server")
 
 
 @client.event
 async def on_member_ban(guild: discord.Guild, user: discord.User):
     """Evento: un utente viene bannato dal server"""
-    logging.info(f"🔨 {user.name} ({user.id}) è stato bannato da {guild.name}")
-    await lock_user_on_site(user.id, "banned")
+    gc = get_guild_config(guild.id)
+    if gc is None:
+        return  # Guild not managed
+    logging.info(f"🔨 [{gc.slug}] {user.name} ({user.id}) è stato bannato da {guild.name}")
+    await lock_user_on_site(gc, user.id, "banned")
 
 
 @client.event
 async def on_member_update(before: discord.Member, after: discord.Member):
     """Evento: un membro viene aggiornato (cambio ruoli, nickname, ecc.)"""
-    # Verifica se i ruoli o il nickname sono cambiati
+    gc = get_guild_config(after.guild.id)
+    if gc is None:
+        return  # Guild not managed
+
     roles_changed = before.roles != after.roles
     nick_changed = before.nick != after.nick
-    
+
     if roles_changed or nick_changed:
-        # Sincronizza sempre i ruoli aggiornati sul sito
-        logging.info(f"🔄 Sincronizzazione ruoli per {after.name} ({after.id})")
-        await sync_user_on_site(after)
+        logging.info(f"🔄 [{gc.slug}] Sincronizzazione ruoli per {after.name} ({after.id})")
+        await sync_user_on_site(gc, after)
 
 
 @client.event
 async def on_guild_role_create(role: discord.Role):
     """Evento: un ruolo viene creato"""
-    logging.info(f"🆕 Ruolo creato: {role.name} ({role.id})")
-    await sync_all_roles(role.guild)
+    gc = get_guild_config(role.guild.id)
+    if gc is None:
+        return
+    logging.info(f"🆕 [{gc.slug}] Ruolo creato: {role.name} ({role.id})")
+    await sync_all_roles(gc, role.guild)
 
 
 @client.event
 async def on_guild_role_delete(role: discord.Role):
     """Evento: un ruolo viene eliminato"""
-    logging.info(f"🗑️ Ruolo eliminato: {role.name} ({role.id})")
-    await sync_all_roles(role.guild)
+    gc = get_guild_config(role.guild.id)
+    if gc is None:
+        return
+    logging.info(f"🗑️ [{gc.slug}] Ruolo eliminato: {role.name} ({role.id})")
+    await sync_all_roles(gc, role.guild)
 
 
 @client.event
 async def on_guild_role_update(before: discord.Role, after: discord.Role):
     """Evento: un ruolo viene aggiornato"""
+    gc = get_guild_config(after.guild.id)
+    if gc is None:
+        return
     if before.name != after.name:
-        logging.info(f"✏️ Ruolo rinominato: {before.name} -> {after.name} ({after.id})")
-        await sync_all_roles(after.guild)
+        logging.info(f"✏️ [{gc.slug}] Ruolo rinominato: {before.name} -> {after.name} ({after.id})")
+        await sync_all_roles(gc, after.guild)
 
 
 @client.event
@@ -422,14 +637,20 @@ async def on_message(message: discord.Message):
         return
 
     content = (message.content or '').strip()
-    
-    # Test & diagnostic commands (myroles, testconnection, partecipa/declina/annulla/forse)
-    await test.handle_test_commands(message, client, PORTAL_HOST, PORTAL_PORT, REGISTER_SECRET)
-    
+
+    # Get per-guild config
+    gc = None
+    if message.guild:
+        gc = get_guild_config(message.guild.id)
+    if gc is None and message.guild is not None:
+        return  # Guild not managed — ignore commands
+
+    # Test & diagnostic commands (per-guild)
+    await test.handle_test_commands(message, client, gc)
+
     # Comando semplice: !registrami
     if content.lower().startswith('!registrami') or content.lower().startswith('/registrami'):
         member = message.author
-        # Se il comando non è stato inviato in un server, informiamo
         if message.guild is None:
             try:
                 await message.reply("❌ Questo comando va eseguito all'interno del server, non in DM.")
@@ -437,7 +658,6 @@ async def on_message(message: discord.Message):
                 pass
             return
 
-        # Prova a ottenere l'oggetto Member dal guild (cache prima, poi fetch se necessario)
         guild_member = message.guild.get_member(member.id)
         if guild_member is None:
             try:
@@ -445,28 +665,22 @@ async def on_message(message: discord.Message):
             except Exception:
                 guild_member = None
 
-        # ID del ruolo di verifica
-        VERIF_ROLE_ID = await bot_config.get_verification_role_id(PORTAL_HOST, PORTAL_PORT, REGISTER_SECRET)
+        # ID del ruolo di verifica — from per-guild config (no API call needed)
+        VERIF_ROLE_ID = gc.verification_role_id
 
-        # Determina le roles dal guild_member
-        # Solo ruoli diversi da '@everyone'
         roles = []
         has_verified = False
         if guild_member:
             for role in guild_member.roles:
                 if role.name != '@everyone':
                     roles.append({'id': role.id, 'name': role.name})
-                # Controllo tramite ID del ruolo
                 if VERIF_ROLE_ID and str(role.id) == VERIF_ROLE_ID:
                     has_verified = True
 
-        # Se non abbiamo trovato il ruolo verificato, rispondi
-        # Owner Bypass
         is_owner = message.guild.owner_id == member.id
-        
+
         if is_owner:
             has_verified = True
-            # Inject special owner role
             roles.append({'id': 'DISCORD_OWNER', 'name': 'Discord Owner'})
 
         if not has_verified and not is_owner:
@@ -485,13 +699,13 @@ async def on_message(message: discord.Message):
         }
 
         data = await api_client.api_post(
-            PORTAL_HOST, PORTAL_PORT, '/api/bot/register',
-            payload=payload, secret=REGISTER_SECRET, org_tag=bot_config.get_org_tag(),
+            gc.portal_host_internal, gc.portal_port_internal, '/api/bot/register',
+            payload=payload, secret=gc.bot_secret, org_tag=gc.org_tag,
             timeout_total=30, timeout_connect=10, timeout_read=10,
         )
 
         if data is None:
-            logging.error(f"Timeout/errore rete durante la registrazione per {member.name}")
+            logging.error(f"[{gc.slug}] Timeout/errore rete durante la registrazione per {member.name}")
             try:
                 await message.reply("❌ Timeout o errore di rete durante la comunicazione con il sito. Riprova più tardi.")
             except Exception:
@@ -501,17 +715,15 @@ async def on_message(message: discord.Message):
         if data.get('status') == 'ok' and 'http_status' not in data:
             password = data.get('password')
 
-            # Invia prima il messaggio di conferma nel canale
             try:
                 await message.reply(f"✅ Richiesta di registrazione inviata per {member.mention}. Ti invierò la password in DM.")
             except Exception as reply_err:
                 logging.error(f"Errore invio risposta canale: {reply_err}")
 
-            # Poi invia la password in DM
             if password:
                 try:
                     dm = await member.create_dm()
-                    await dm.send(f"La tua password temporanea per il sito è: {password}\nConservala e cambiala dopo il primo accesso a {bot_config.get_site_url()}.")
+                    await dm.send(f"La tua password temporanea per il sito è: {password}\nConservala e cambiala dopo il primo accesso a {gc.public_site_url}.")
                 except Exception as dm_err:
                     logging.error(f"Errore invio DM: {dm_err}")
                     try:
@@ -528,7 +740,6 @@ async def on_message(message: discord.Message):
     # Comando: !resetpassword (o /resetpassword)
     if content.lower().startswith('!resetpassword') or content.lower().startswith('/resetpassword'):
         member = message.author
-        # Se il comando non è stato inviato in un server, informiamo
         if message.guild is None:
             try:
                 await message.reply("❌ Questo comando va eseguito all'interno del server, non in DM.")
@@ -536,7 +747,6 @@ async def on_message(message: discord.Message):
                 pass
             return
 
-        # Prova a ottenere l'oggetto Member dal guild
         guild_member = message.guild.get_member(member.id)
         if guild_member is None:
             try:
@@ -544,19 +754,15 @@ async def on_message(message: discord.Message):
             except Exception:
                 guild_member = None
 
-        # ID del ruolo di verifica configurabile via env
-        VERIF_ROLE_ID = await bot_config.get_verification_role_id(PORTAL_HOST, PORTAL_PORT, REGISTER_SECRET)
+        VERIF_ROLE_ID = gc.verification_role_id
 
-        # Determina le roles dal guild_member
         has_verified = False
         if guild_member:
             for role in guild_member.roles:
-                # Controllo tramite ID del ruolo
                 if VERIF_ROLE_ID and str(role.id) == VERIF_ROLE_ID:
                     has_verified = True
                     break
-        # Se non abbiamo trovato il ruolo verificato, rispondi
-        # Owner Bypass
+
         is_owner = message.guild.owner_id == member.id
         if not has_verified and not is_owner:
             try:
@@ -570,13 +776,13 @@ async def on_message(message: discord.Message):
         }
 
         data = await api_client.api_post(
-            PORTAL_HOST, PORTAL_PORT, '/api/bot/reset-password',
-            payload=payload, secret=REGISTER_SECRET, org_tag=bot_config.get_org_tag(),
+            gc.portal_host_internal, gc.portal_port_internal, '/api/bot/reset-password',
+            payload=payload, secret=gc.bot_secret, org_tag=gc.org_tag,
             timeout_total=30, timeout_connect=10, timeout_read=10,
         )
 
         if data is None:
-            logging.error(f"Timeout/errore rete durante il reset password per {member.name}")
+            logging.error(f"[{gc.slug}] Timeout/errore rete durante il reset password per {member.name}")
             try:
                 await message.reply("❌ Timeout o errore di rete durante la comunicazione con il sito. Riprova più tardi.")
             except Exception:
@@ -586,17 +792,15 @@ async def on_message(message: discord.Message):
         if data.get('status') == 'ok' and 'http_status' not in data:
             password = data.get('password', '')
 
-            # Invia prima il messaggio di conferma nel canale
             try:
                 await message.reply(f"✅ Password resettata con successo per {member.mention}. Ti invierò la nuova password in DM.")
             except Exception as reply_err:
                 logging.error(f"Errore invio risposta canale: {reply_err}")
 
-            # Poi invia la password in DM
             if password:
                 try:
                     dm = await member.create_dm()
-                    await dm.send(f"La tua nuova password temporanea per il sito è: {password}\nConservala e cambiala dopo il primo accesso a {bot_config.get_site_url()}.")
+                    await dm.send(f"La tua nuova password temporanea per il sito è: {password}\nConservala e cambiala dopo il primo accesso a {gc.public_site_url}.")
                 except Exception as dm_err:
                     logging.error(f"Errore invio DM: {dm_err}")
                     try:
@@ -612,6 +816,10 @@ async def on_message(message: discord.Message):
 
 
 if __name__ == "__main__":
+    if not TOKEN:
+        print("❌ DISCORD_TOKEN not set in .env")
+        exit(1)
+
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     try:
@@ -641,7 +849,6 @@ if __name__ == "__main__":
         if pending:
             logging.info(f"Waiting up to 5s for {len(pending)} tasks to complete...")
             try:
-                # Run wait with timeout
                 loop.run_until_complete(asyncio.wait(pending, timeout=5))
             except Exception as e:
                 logging.error(f"Error waiting for tasks: {e}")
