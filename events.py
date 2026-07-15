@@ -554,8 +554,13 @@ class EventView(View):
             except Exception as e:
                 logging.error(f"Failed to edit event message after signup (message_id={msg.id}): {e}")
         else:
-            error_msg = res.get('message', 'Errore sconosciuto') if res else "Errore di comunicazione con il sito."
-            await interaction.followup.send(f"Errore durante la registrazione: {error_msg}", ephemeral=True)
+            if res is None:
+                # Network/timeout error — site unreachable
+                error_msg = "Errore di rete: il sito non è raggiungibile. Riprova tra qualche minuto."
+            else:
+                # HTTP error response from the site
+                error_msg = f"Errore dal sito: {res.get('message', 'Errore sconosciuto')}"
+            await interaction.followup.send(error_msg, ephemeral=True)
 
 async def fetch_event_channels(guild_config: GuildConfig) -> list[str]:
     """Fetch event channels for a specific guild from its org container."""

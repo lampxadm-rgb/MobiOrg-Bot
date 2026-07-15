@@ -135,6 +135,17 @@ async def routing_refresh_task():
         await asyncio.sleep(ROUTING_REFRESH_INTERVAL)
         try:
             await refresh_routing()
+            # After a successful refresh, retry role sync for guilds that
+            # haven't been synced yet (e.g. their container was down at startup).
+            unsynced = routing_manager.get_unsynced_guilds()
+            if unsynced:
+                logging.info(f"🔄 {len(unsynced)} unsynced guild(s) detected — retrying role sync...")
+                for gc in unsynced:
+                    guild = client.get_guild(gc.guild_id)
+                    if guild is not None:
+                        client.loop.create_task(sync_all_roles(gc, guild))
+                    else:
+                        logging.warning(f"⚠️ Cannot sync guild {gc.guild_id} — guild not found in Discord client")
         except Exception as e:
             logging.error(f"Error in routing refresh task: {e}")
 
@@ -299,11 +310,14 @@ async def sync_all_roles(guild_config: GuildConfig, guild: discord.Guild):
 
     if data is None:
         logging.error(f"❌ [{guild_config.slug}] Errore comunicazione con sito per sincronizzazione ruoli: network/timeout")
+        routing_manager.mark_sync_failed(guild_config.guild_id)
         return False
     if data.get('http_status') and data.get('http_status') != 200:
         logging.warning(f"⚠️ [{guild_config.slug}] Errore sincronizzazione ruoli {guild.name}: HTTP {data.get('http_status')}")
+        routing_manager.mark_sync_failed(guild_config.guild_id)
         return False
     logging.info(f"✅ [{guild_config.slug}] Ruoli sincronizzati per {guild.name}: {data.get('message', '')}")
+    routing_manager.mark_synced(guild_config.guild_id)
     return True
 
 
@@ -707,7 +721,7 @@ async def on_message(message: discord.Message):
         if data is None:
             logging.error(f"[{gc.slug}] Timeout/errore rete durante la registrazione per {member.name}")
             try:
-                await message.reply("❌ Timeout o errore di rete durante la comunicazione con il sito. Riprova più tardi.")
+                await message.reply("❌ Errore di rete: il sito non è raggiungibile. Riprova tra qualche minuto.")
             except Exception:
                 pass
             return
@@ -784,7 +798,7 @@ async def on_message(message: discord.Message):
         if data is None:
             logging.error(f"[{gc.slug}] Timeout/errore rete durante il reset password per {member.name}")
             try:
-                await message.reply("❌ Timeout o errore di rete durante la comunicazione con il sito. Riprova più tardi.")
+                await message.reply("❌ Errore di rete: il sito non è raggiungibile. Riprova tra qualche minuto.")
             except Exception:
                 pass
             return

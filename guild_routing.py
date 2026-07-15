@@ -21,6 +21,7 @@ class GuildRoutingManager:
     def __init__(self):
         self._guilds: dict[int, GuildConfig] = {}
         self._secret_index: dict[str, GuildConfig] = {}  # bot_secret → GuildConfig (for inbound auth)
+        self._synced_guild_ids: set[int] = set()  # guild IDs that have had a successful role sync
 
     async def refresh(self, registry_url: str, registry_key: str) -> int:
         """Fetch the full routing table from the portal registry.
@@ -113,8 +114,25 @@ class GuildRoutingManager:
         gc = self._guilds.pop(guild_id, None)
         if gc and gc.bot_secret:
             self._secret_index.pop(gc.bot_secret, None)
+        self._synced_guild_ids.discard(guild_id)
         if gc:
             logging.info(f"🗑️ Removed guild {guild_id} ({gc.slug}) from routing table")
+
+    def mark_synced(self, guild_id: int) -> None:
+        """Mark a guild as having been successfully role-synced."""
+        self._synced_guild_ids.add(guild_id)
+
+    def mark_sync_failed(self, guild_id: int) -> None:
+        """Mark a guild as NOT synced (e.g. after a failed sync attempt) so it can be retried."""
+        self._synced_guild_ids.discard(guild_id)
+
+    def is_synced(self, guild_id: int) -> bool:
+        """Check if a guild has been successfully synced."""
+        return guild_id in self._synced_guild_ids
+
+    def get_unsynced_guilds(self) -> list[GuildConfig]:
+        """Return guild configs for guilds that have not yet been successfully synced."""
+        return [gc for gid, gc in self._guilds.items() if gid not in self._synced_guild_ids]
 
     def __len__(self) -> int:
         return len(self._guilds)
