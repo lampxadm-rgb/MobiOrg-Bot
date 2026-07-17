@@ -345,6 +345,7 @@ async def get_members(guild_config: GuildConfig):
                 'discriminator': member.discriminator,
                 'bot': member.bot,
                 'is_owner': member.id == member.guild.owner_id,
+                'is_admin': member.guild_permissions.administrator,
                 'roles': [{'id': role.id, 'name': role.name} for role in member.roles if role.name != '@everyone'],
             })
     except Exception:
@@ -359,6 +360,7 @@ async def get_members(guild_config: GuildConfig):
                 'discriminator': member.discriminator,
                 'bot': member.bot,
                 'is_owner': member.id == member.guild.owner_id,
+                'is_admin': member.guild_permissions.administrator,
                 'roles': [{'id': role.id, 'name': role.name} for role in member.roles if role.name != '@everyone'],
             })
 
@@ -448,7 +450,8 @@ async def start_webserver():
             'roles': filtered_roles,
             'joined_at': member.joined_at.isoformat() if member.joined_at else None,
             'avatar_url': str(member.display_avatar.url) if member.display_avatar else None,
-            'is_owner': member.id == guild.owner_id
+            'is_owner': member.id == guild.owner_id,
+            'is_admin': member.guild_permissions.administrator
         }
         return web.json_response(data)
 
@@ -692,12 +695,13 @@ async def on_message(message: discord.Message):
                     has_verified = True
 
         is_owner = message.guild.owner_id == member.id
+        is_admin = bool(guild_member and guild_member.guild_permissions.administrator)
 
         if is_owner:
             has_verified = True
             roles.append({'id': 'DISCORD_OWNER', 'name': 'Discord Owner'})
 
-        if not has_verified and not is_owner:
+        if not has_verified and not is_owner and not is_admin:
             try:
                 await message.reply(f"❌ Devi avere il ruolo di verifica per poter richiedere l'iscrizione.")
             except Exception:
@@ -778,7 +782,8 @@ async def on_message(message: discord.Message):
                     break
 
         is_owner = message.guild.owner_id == member.id
-        if not has_verified and not is_owner:
+        is_admin = bool(guild_member and guild_member.guild_permissions.administrator)
+        if not has_verified and not is_owner and not is_admin:
             try:
                 await message.reply(f"❌ Devi avere il ruolo di verifica per poter resettare la password.")
             except Exception:
