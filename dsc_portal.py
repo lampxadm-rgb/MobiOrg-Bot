@@ -455,10 +455,81 @@ async def start_webserver():
         }
         return web.json_response(data)
 
+    # ── Portal-authed members endpoints (X-PORTAL-SECRET, no IP check) ──
+    # The portal app (172.18.0.1 on dsc-net) uses these to verify a Discord
+    # user's owner/admin status before granting org_admin privileges. They take
+    # the guild_id as a path param and resolve the GuildConfig from it directly
+    # (instead of reverse-looking up the secret via the middleware).
+    async def portal_members_handler(request):
+        guild_id = request.match_info.get('guild_id')
+        try:
+            gid = int(guild_id)
+        except (TypeError, ValueError):
+            return web.json_response({'error': 'Invalid guild ID format'}, status=400)
+
+        guild_config = routing_manager.get(gid)
+        if guild_config is None:
+            return web.json_response({'error': 'Guild not found'}, status=404)
+
+        members = await get_members(guild_config)
+        return web.json_response(members)
+
+    async def portal_member_handler(request):
+        guild_id = request.match_info.get('guild_id')
+        user_id = request.match_info.get('user_id')
+        try:
+            gid = int(guild_id)
+            uid = int(user_id)
+        except (TypeError, ValueError):
+            return web.json_response({'error': 'Invalid ID format'}, status=400)
+
+        guild_config = routing_manager.get(gid)
+        if guild_config is None:
+            return web.json_response({'error': 'Guild not found'}, status=404)
+
+        if not client.is_ready():
+            return web.json_response({'error': 'Bot not ready'}, status=503)
+
+        guild = client.get_guild(guild_config.guild_id)
+        if not guild:
+            return web.json_response({'error': 'Guild not found'}, status=404)
+
+        member = guild.get_member(uid)
+        if not member:
+            try:
+                member = await guild.fetch_member(uid)
+            except discord.NotFound:
+                return web.json_response({'error': 'Member not found'}, status=404)
+            except discord.HTTPException:
+                return web.json_response({'error': 'Discord API error'}, status=500)
+
+        filtered_roles = []
+        for role in member.roles:
+            if role.name == '@everyone': continue
+            if role.managed: continue
+            filtered_roles.append({'id': str(role.id), 'name': role.name})
+
+        data = {
+            'id': str(member.id),
+            'name': member.name,
+            'display_name': member.display_name,
+            'nick': member.nick,
+            'discriminator': member.discriminator,
+            'bot': member.bot,
+            'roles': filtered_roles,
+            'joined_at': member.joined_at.isoformat() if member.joined_at else None,
+            'avatar_url': str(member.display_avatar.url) if member.display_avatar else None,
+            'is_owner': member.id == guild.owner_id,
+            'is_admin': member.guild_permissions.administrator
+        }
+        return web.json_response(data)
+
     # Register routes
     app.add_routes([web.get('/status', status_handler)])
     app.add_routes([web.get('/portal/status', portal_status_handler)])
     app.add_routes([web.post('/portal/reload-routing', portal_reload_routing_handler)])
+    app.add_routes([web.get('/portal/members/{guild_id}', portal_members_handler)])
+    app.add_routes([web.get('/portal/members/{guild_id}/{user_id}', portal_member_handler)])
     app.add_routes([web.get('/members', members_handler)])
     app.add_routes([web.get('/members/{user_id}', member_handler)])
 
