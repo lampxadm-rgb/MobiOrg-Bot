@@ -66,36 +66,38 @@ class PresenceMonitor:
         # 2. Check presence for each active event
         if events_list:
             configured_voice_channels = gc.presence_voice_channels
+            # Star Comms guard: when presence_source is 'starcomms', the
+            # site cron handles presence monitoring. Skip the voice-channel
+            # check + update_presence call, but keep updating embeds.
+            sc_presence = gc.starcomms_presence_source == 'starcomms'
 
             for event in events_list:
                 event_id = event['id']
                 participants = event.get('participants', [])
 
-                if not participants:
-                    continue
+                if not sc_presence and participants:
+                    present_users = []
 
-                present_users = []
+                    # Check voice states in this guild only
+                    for member_id_str in participants:
+                        try:
+                            member_id = int(member_id_str)
+                            member = guild.get_member(member_id)
+                            if member and member.voice and member.voice.channel:
+                                channel_id_str = str(member.voice.channel.id)
+                                if not configured_voice_channels or channel_id_str in configured_voice_channels:
+                                    present_users.append(member_id_str)
+                        except Exception:
+                            continue
 
-                # Check voice states in this guild only
-                for member_id_str in participants:
-                    try:
-                        member_id = int(member_id_str)
-                        member = guild.get_member(member_id)
-                        if member and member.voice and member.voice.channel:
-                            channel_id_str = str(member.voice.channel.id)
-                            if not configured_voice_channels or channel_id_str in configured_voice_channels:
-                                present_users.append(member_id_str)
-                    except Exception:
-                        continue
+                    present_users = list(set(present_users))
 
-                present_users = list(set(present_users))
-
-                if present_users:
-                    await self.call_api(gc, 'update_presence', {
-                        'event_id': event_id,
-                        'discord_ids': present_users,
-                        'increment': gc.event_check_interval / 60
-                    })
+                    if present_users:
+                        await self.call_api(gc, 'update_presence', {
+                            'event_id': event_id,
+                            'discord_ids': present_users,
+                            'increment': gc.event_check_interval / 60
+                        })
 
                 # Update Discord Message with latest data
                 if 'channel_id' in event and 'message_id' in event:

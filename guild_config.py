@@ -161,5 +161,16 @@ class GuildConfig:
         except (TypeError, ValueError):
             return 24.0
 
+    @property
+    def starcomms_presence_source(self) -> str:
+        """Presence source: 'discord' (bot monitors voice) or 'starcomms'
+        (site cron monitors Star Comms roster).
+
+        When 'starcomms', the bot skips voice-channel presence monitoring
+        for this guild but still finalizes events and updates embeds.
+        """
+        src = str(self.config.get('starcomms_presence_source', 'discord'))
+        return src if src in ('discord', 'starcomms') else 'discord'
+
     def __repr__(self) -> str:
         return f"GuildConfig(guild_id={self.guild_id}, slug='{self.slug}', site_url='{self.site_url}')"
