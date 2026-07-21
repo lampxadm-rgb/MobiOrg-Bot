@@ -384,16 +384,37 @@ async def start_webserver():
 
     # ── Portal-exclusive endpoints (X-PORTAL-SECRET auth) ──
     async def portal_status_handler(request):
+        # IMPORTANT: iterate over client.guilds (the guilds the bot is
+        # actually a member of on Discord), NOT routing_manager.all_guilds()
+        # (which is the full portal registry — it contains every registered
+        # org even if the bot was never invited or was kicked). Using the
+        # routing table here caused the portal to always report "Bot online"
+        # for every org regardless of actual Discord membership. We enrich
+        # each real guild with its routing metadata (slug, site_url) when
+        # available.
+        guilds_list = []
+        if client.is_ready():
+            for guild in client.guilds:
+                gc = routing_manager.get(guild.id)
+                if gc is not None:
+                    guilds_list.append({
+                        'guild_id': str(gc.guild_id),
+                        'slug': gc.slug,
+                        'site_url': gc.site_url,
+                    })
+                else:
+                    # Bot is in this guild but it's not (yet) in the routing
+                    # table — still report it as present so the portal can
+                    # show "online" (the routing entry will catch up on the
+                    # next refresh).
+                    guilds_list.append({
+                        'guild_id': str(guild.id),
+                        'slug': '',
+                        'site_url': '',
+                    })
         return web.json_response({
             'status': 'ok',
-            'guilds': [
-                {
-                    'guild_id': str(gc.guild_id),
-                    'slug': gc.slug,
-                    'site_url': gc.site_url,
-                }
-                for gc in routing_manager.all_guilds()
-            ],
+            'guilds': guilds_list,
             'ready': client.is_ready(),
         })
 
