@@ -4,6 +4,7 @@ import logging
 import logging.handlers
 import gzip
 import shutil
+import signal
 
 import discord
 from dotenv import load_dotenv
@@ -930,6 +931,14 @@ if __name__ == "__main__":
     if not TOKEN:
         print("❌ DISCORD_TOKEN not set in .env")
         exit(1)
+
+    # Defense-in-depth: handle SIGTERM the same way as SIGINT (KeyboardInterrupt).
+    # If the container sends SIGTERM (Docker default) instead of SIGINT (STOPSIGNAL),
+    # this ensures the graceful shutdown path still runs.
+    def _sigterm_handler(signum, frame):
+        logging.info("Shutdown signal received (SIGTERM)...")
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, _sigterm_handler)
 
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
