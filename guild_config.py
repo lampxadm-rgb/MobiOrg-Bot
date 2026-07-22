@@ -169,8 +169,88 @@ class GuildConfig:
         When 'starcomms', the bot skips voice-channel presence monitoring
         for this guild but still finalizes events and updates embeds.
         """
-        src = str(self.config.get('starcomms_presence_source', 'discord'))
-        return src if src in ('discord', 'starcomms') else 'discord'
+        src = str(self.config.get('starcomms_presence_source', 'starcomms'))
+        return src if src in ('discord', 'starcomms') else 'starcomms'
+
+    @property
+    def starcomms_enabled(self) -> bool:
+        """Whether Star Comms is enabled for this org.
+
+        The bot only skips voice-channel presence monitoring when Star Comms
+        is **enabled** AND ``starcomms_presence_source`` is ``'starcomms'``.
+        This prevents a misconfiguration trap: if the admin disables Star Comms
+        but leaves ``presence_source`` at its default (``'starcomms'``), the
+        bot must still monitor Discord voice channels — otherwise nobody
+        would monitor presence (the cron also requires ``enabled=1``).
+        """
+        val = self.config.get('starcomms_enabled', False)
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str):
+            return val.lower() in ('1', 'true', 'yes', 'on')
+        if isinstance(val, (int, float)):
+            return bool(val)
+        return False
 
     def __repr__(self) -> str:
         return f"GuildConfig(guild_id={self.guild_id}, slug='{self.slug}', site_url='{self.site_url}')"
+
+
+# ── Config enrichment helper ───────────────────────────────────────────
+
+def build_config_from_api_response(data: dict) -> dict:
+    """Build a ``config`` dict from a ``GET /api/bot/config`` API response.
+
+    This is the single source of truth for mapping API response keys to the
+    ``GuildConfig.config`` dict keys consumed by the derived properties.
+    Used by:
+
+    - The dev-fallback path in ``dsc_portal.py::init_routing_table()``
+    - The routing-refresh enrichment in ``guild_routing.py::refresh()``
+
+    ``data`` is the raw JSON dict returned by ``BotController::getConfig()``.
+    Missing keys fall back to the GuildConfig property defaults.
+    """
+    config: dict = {}
+
+    if data.get('verification_role_id'):
+        config['verification_role_id'] = str(data['verification_role_id'])
+    if data.get('presence_voice_channels') is not None:
+        channels = data['presence_voice_channels']
+        if isinstance(channels, list):
+            config['presence_voice_channels'] = [str(ch) for ch in channels]
+    if data.get('org_tag'):
+        config['org_tag'] = str(data['org_tag'])
+
+    try:
+        config['event_presence'] = float(data.get('event_presence', 50.0))
+    except (TypeError, ValueError):
+        config['event_presence'] = 50.0
+    try:
+        config['event_check_interval'] = int(data.get('event_check_interval', 60))
+    except (TypeError, ValueError):
+        config['event_check_interval'] = 60
+    try:
+        config['events_cleanup_interval'] = int(data.get('events_cleanup_interval', 300))
+    except (TypeError, ValueError):
+        config['events_cleanup_interval'] = 300
+    try:
+        config['event_cleanup_delay_hours'] = float(data.get('event_cleanup_delay_hours', 24.0))
+    except (TypeError, ValueError):
+        config['event_cleanup_delay_hours'] = 24.0
+
+    # Star Comms flags
+    src = str(data.get('starcomms_presence_source', 'starcomms'))
+    config['starcomms_presence_source'] = src if src in ('discord', 'starcomms') else 'starcomms'
+
+    enabled_val = data.get('starcomms_enabled', False)
+    if isinstance(enabled_val, bool):
+        config['starcomms_enabled'] = enabled_val
+    elif isinstance(enabled_val, str):
+        config['starcomms_enabled'] = enabled_val.lower() in ('1', 'true', 'yes', 'on')
+    elif isinstance(enabled_val, (int, float)):
+        config['starcomms_enabled'] = bool(enabled_val)
+    else:
+        config['starcomms_enabled'] = False
+
+    return config

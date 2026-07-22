@@ -66,10 +66,16 @@ class PresenceMonitor:
         # 2. Check presence for each active event
         if events_list:
             configured_voice_channels = gc.presence_voice_channels
-            # Star Comms guard: when presence_source is 'starcomms', the
-            # site cron handles presence monitoring. Skip the voice-channel
-            # check + update_presence call, but keep updating embeds.
-            sc_presence = gc.starcomms_presence_source == 'starcomms'
+            # Star Comms guard: when Star Comms is enabled AND the presence
+            # source is 'starcomms', the site cron handles presence monitoring.
+            # Skip the voice-channel check + update_presence call, but keep
+            # updating embeds and finalizing events.
+            # Checking BOTH flags prevents a misconfiguration trap: if the
+            # admin disables Star Comms but leaves presence_source at its
+            # default ('starcomms'), the bot must still monitor Discord voice
+            # — otherwise nobody would monitor presence (the cron also
+            # requires enabled=1).
+            sc_presence = gc.starcomms_enabled and gc.starcomms_presence_source == 'starcomms'
 
             for event in events_list:
                 event_id = event['id']

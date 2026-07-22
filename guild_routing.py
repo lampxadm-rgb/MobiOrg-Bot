@@ -12,7 +12,8 @@ import logging
 from typing import Any
 
 import registry_client
-from guild_config import GuildConfig
+import api_client
+from guild_config import GuildConfig, build_config_from_api_response
 
 
 class GuildRoutingManager:
@@ -45,6 +46,14 @@ class GuildRoutingManager:
             except Exception as e:
                 logging.error(f"❌ Error parsing routing entry for guild {guild_id_str}: {e}")
 
+        # Enrich each GuildConfig with per-org settings from /api/bot/config.
+        # The registry routing blob (orgs.config) is not populated by any writer
+        # today, so we fetch the live config from each org container directly.
+        # This ensures the bot picks up event_presence, presence_voice_channels,
+        # starcomms_enabled, starcomms_presence_source, etc.
+        if new_guilds:
+            await self._enrich_configs(new_guilds)
+
         old_count = len(self._guilds)
         self._guilds = new_guilds
         self._secret_index = new_secret_index
@@ -60,6 +69,46 @@ class GuildRoutingManager:
             logging.info(f"   → Guild {gc.guild_id} ({gc.slug}) → {gc.site_url}")
 
         return len(self._guilds)
+
+    async def _enrich_configs(self, guilds: dict[int, GuildConfig]) -> None:
+        """Fetch per-org config from each org container's ``/api/bot/config``.
+
+        The registry routing blob (``orgs.config`` JSONB) is not populated by
+        any writer today. Without this enrichment, all GuildConfig derived
+        properties (event_presence, presence_voice_channels, starcomms_*)
+        would stay at their hardcoded defaults in production.
+
+        On failure (container down, network error, non-200), the GuildConfig
+        keeps its existing defaults from the registry blob (usually empty).
+        The next successful refresh will pick up the correct config.
+        """
+        import asyncio
+
+        async def _fetch_one(gc: GuildConfig):
+            try:
+                data = await api_client.api_get(
+                    gc.portal_host_internal, gc.portal_port_internal, '/api/bot/config',
+                    secret=gc.bot_secret, org_tag=gc.org_tag, timeout_total=5,
+                    max_retries=1, retry_delay=0.5,
+                )
+                if data and isinstance(data, dict):
+                    api_config = build_config_from_api_response(data)
+                    # Preserve _public_site_url from the registry blob if present
+                    if '_public_site_url' in gc.config:
+                        api_config['_public_site_url'] = gc.config['_public_site_url']
+                    gc.config = api_config
+                    logging.debug(f"   ↳ Config enriched for {gc.slug}: "
+                                  f"starcomms_enabled={gc.starcomms_enabled}, "
+                                  f"presence_source={gc.starcomms_presence_source}")
+                else:
+                    logging.warning(f"   ↳ Config enrichment failed for {gc.slug}: "
+                                    f"no response from /api/bot/config (container down?)")
+            except Exception as e:
+                logging.warning(f"   ↳ Config enrichment error for {gc.slug}: {e}")
+
+        # Fetch all guilds concurrently to minimize refresh latency
+        await asyncio.gather(*[_fetch_one(gc) for gc in guilds.values()],
+                             return_exceptions=True)
 
     async def fetch_single(self, registry_url: str, registry_key: str, guild_id: int) -> bool:
         """Fetch a single org from the registry and add/update it.
@@ -80,6 +129,8 @@ class GuildRoutingManager:
                 'config': data.get('config') or {},
             }
             gc = GuildConfig.from_registry_entry(str(guild_id), entry)
+            # Enrich with live config from the org container
+            await self._enrich_configs({gc.guild_id: gc})
             self._guilds[gc.guild_id] = gc
             if gc.bot_secret:
                 self._secret_index[gc.bot_secret] = gc

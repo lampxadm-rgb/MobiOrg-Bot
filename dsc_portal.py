@@ -65,7 +65,7 @@ import events
 import test
 import presences
 from guild_routing import routing_manager
-from guild_config import GuildConfig
+from guild_config import GuildConfig, build_config_from_api_response
 from bot_middleware import auth_middleware
 import registry_client
 
@@ -177,19 +177,7 @@ async def init_routing_table():
 
         config = {}
         if data:
-            if data.get('verification_role_id'):
-                config['verification_role_id'] = str(data['verification_role_id'])
-            if data.get('presence_voice_channels') is not None:
-                config['presence_voice_channels'] = [str(ch) for ch in data['presence_voice_channels']]
-            if data.get('org_tag'):
-                config['org_tag'] = str(data['org_tag'])
-            # NOTE: site_url from the API is the PUBLIC url (e.g. https://dsc.mywire.org).
-            # In dev fallback, the bot must call the LOCAL site (127.0.0.1:81), not the public URL.
-            # So we DO NOT store the public site_url in config — we force the legacy host/port.
-            config['event_presence'] = float(data.get('event_presence', 50.0))
-            config['event_check_interval'] = int(data.get('event_check_interval', 60))
-            config['events_cleanup_interval'] = int(data.get('events_cleanup_interval', 300))
-            config['event_cleanup_delay_hours'] = float(data.get('event_cleanup_delay_hours', 24.0))
+            config = build_config_from_api_response(data)
         else:
             logging.error("❌ Failed to fetch config from legacy portal in dev fallback")
 
