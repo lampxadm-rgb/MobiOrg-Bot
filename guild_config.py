@@ -108,8 +108,24 @@ class GuildConfig:
 
     @property
     def org_tag(self) -> str:
-        """Org tag for API User-Agent identification."""
-        return str(self.config.get('org_tag', 'DSC'))
+        """Org tag for API User-Agent identification.
+
+        Priority: explicit ``org_tag`` in config → ``slug`` (always available
+        from the registry entry) → ``DSC`` (last-resort default).
+
+        The slug is used as the natural fallback because the per-org config
+        fetched from ``/api/bot/config`` may not include an ``org_tag`` key
+        (the ``org_tag`` system setting is rarely set explicitly), and the
+        registry routing blob does not populate ``config`` at all. Without
+        this fallback, every guild would identify as ``DSC`` in the
+        User-Agent header during the initial config-enrichment fetch.
+        """
+        tag = self.config.get('org_tag')
+        if tag:
+            return str(tag)
+        if self.slug:
+            return self.slug
+        return 'DSC'
 
     @property
     def verification_role_id(self) -> str | None:
