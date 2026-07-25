@@ -117,3 +117,70 @@ async def push_config(registry_url: str, registry_key: str, guild_id: int, confi
     except Exception as e:
         logging.error(f"❌ registry push_config error: {e}")
         return None
+
+
+async def fetch_event_share_detail(registry_url: str, registry_key: str, share_id: int, *, timeout_total: float = 10) -> dict[str, Any] | None:
+    """GET /api/registry/collab/events/{share_id} — full share detail + participants.
+
+    Returns {share: {...}, participants: [...]} or None on failure.
+    Used by the bot to render the cross-org participating-orgs header above
+    shared event embeds.
+    """
+    url = registry_url.rstrip('/') + f'/collab/events/{share_id}'
+    headers = _build_headers(registry_key)
+    timeout = aiohttp.ClientTimeout(total=timeout_total)
+
+    try:
+        connector = _make_connector()
+        async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
+            async with session.get(url, headers=headers) as resp:
+                if resp.status == 200:
+                    return await resp.json()
+                elif resp.status == 404:
+                    logging.warning(f"⚠️ registry fetch_event_share_detail: share {share_id} not found")
+                    return None
+                else:
+                    text = await resp.text()
+                    logging.error(f"❌ registry fetch_event_share_detail HTTP {resp.status}: {text[:200]}")
+                    return None
+    except aiohttp.ClientError as e:
+        logging.error(f"❌ registry fetch_event_share_detail network error: {type(e).__name__}: {e}")
+        return None
+    except TimeoutError:
+        logging.error(f"❌ registry fetch_event_share_detail timeout")
+        return None
+    except Exception as e:
+        logging.error(f"❌ registry fetch_event_share_detail error: {e}")
+        return None
+
+
+async def resolve_org_by_slug(registry_url: str, registry_key: str, slug: str, *, timeout_total: float = 10) -> int | None:
+    """GET /api/registry/collab/resolve/{slug} — resolve an org slug to its portal org id.
+
+    Returns the org id (int) or None on failure. Used by the bot to identify
+    its own org when filtering the participating-orgs header content.
+    """
+    url = registry_url.rstrip('/') + f'/collab/resolve/{slug}'
+    headers = _build_headers(registry_key)
+    timeout = aiohttp.ClientTimeout(total=timeout_total)
+
+    try:
+        connector = _make_connector()
+        async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
+            async with session.get(url, headers=headers) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    return int(data.get('org_id') or 0) or None
+                else:
+                    text = await resp.text()
+                    logging.warning(f"⚠️ registry resolve_org_by_slug HTTP {resp.status}: {text[:200]}")
+                    return None
+    except aiohttp.ClientError as e:
+        logging.error(f"❌ registry resolve_org_by_slug network error: {type(e).__name__}: {e}")
+        return None
+    except TimeoutError:
+        logging.error(f"❌ registry resolve_org_by_slug timeout")
+        return None
+    except Exception as e:
+        logging.error(f"❌ registry resolve_org_by_slug error: {e}")
+        return None
