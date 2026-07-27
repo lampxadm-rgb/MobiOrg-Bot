@@ -89,42 +89,11 @@ async def fetch_org(registry_url: str, registry_key: str, guild_id: int, *, time
         return None
 
 
-async def push_config(registry_url: str, registry_key: str, guild_id: int, config: dict, *, timeout_total: float = 10) -> dict[str, Any] | None:
-    """POST /api/registry/org/{guild_id}/config — push per-guild config (deep-merge).
-
-    Returns the merged config dict on success, None on failure.
-    """
-    url = registry_url.rstrip('/') + f'/org/{guild_id}/config'
-    headers = {**_build_headers(registry_key), 'Content-Type': 'application/json'}
-    timeout = aiohttp.ClientTimeout(total=timeout_total)
-
-    try:
-        connector = _make_connector()
-        async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
-            async with session.post(url, json=config, headers=headers) as resp:
-                if resp.status == 200:
-                    return await resp.json()
-                else:
-                    text = await resp.text()
-                    logging.error(f"❌ registry push_config HTTP {resp.status}: {text[:200]}")
-                    return None
-    except aiohttp.ClientError as e:
-        logging.error(f"❌ registry push_config network error: {type(e).__name__}: {e}")
-        return None
-    except TimeoutError:
-        logging.error(f"❌ registry push_config timeout")
-        return None
-    except Exception as e:
-        logging.error(f"❌ registry push_config error: {e}")
-        return None
-
-
 async def fetch_event_share_detail(registry_url: str, registry_key: str, share_id: int, *, timeout_total: float = 10) -> dict[str, Any] | None:
-    """GET /api/registry/collab/events/{share_id} — full share detail + participants.
+    """GET /api/registry/collab/events/{share_id} — fetch cross-org event share detail.
 
-    Returns {share: {...}, participants: [...]} or None on failure.
-    Used by the bot to render the cross-org participating-orgs header above
-    shared event embeds.
+    Returns {share: {from_org: {id, slug, name}, status, ...}, participants: [{org: {id, slug, name}, participant_count, vehicle_list}]}
+    or None on network/timeout error or 404.
     """
     url = registry_url.rstrip('/') + f'/collab/events/{share_id}'
     headers = _build_headers(registry_key)
@@ -154,13 +123,13 @@ async def fetch_event_share_detail(registry_url: str, registry_key: str, share_i
         return None
 
 
-async def resolve_org_by_slug(registry_url: str, registry_key: str, slug: str, *, timeout_total: float = 10) -> int | None:
-    """GET /api/registry/collab/resolve/{slug} — resolve an org slug to its portal org id.
+async def resolve_org_by_slug(registry_url: str, registry_key: str, slug: str, *, timeout_total: float = 10) -> dict[str, Any] | None:
+    """GET /api/registry/collab/resolve/{slug} — resolve an org slug to its portal id.
 
-    Returns the org id (int) or None on failure. Used by the bot to identify
-    its own org when filtering the participating-orgs header content.
+    Returns {id, slug, name} or None on network/timeout error or 404.
     """
-    url = registry_url.rstrip('/') + f'/collab/resolve/{slug}'
+    from urllib.parse import quote
+    url = registry_url.rstrip('/') + f'/collab/resolve/{quote(slug, safe="")}'
     headers = _build_headers(registry_key)
     timeout = aiohttp.ClientTimeout(total=timeout_total)
 
@@ -169,11 +138,13 @@ async def resolve_org_by_slug(registry_url: str, registry_key: str, slug: str, *
         async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
             async with session.get(url, headers=headers) as resp:
                 if resp.status == 200:
-                    data = await resp.json()
-                    return int(data.get('org_id') or 0) or None
+                    return await resp.json()
+                elif resp.status == 404:
+                    logging.warning(f"⚠️ registry resolve_org_by_slug: slug '{slug}' not found")
+                    return None
                 else:
                     text = await resp.text()
-                    logging.warning(f"⚠️ registry resolve_org_by_slug HTTP {resp.status}: {text[:200]}")
+                    logging.error(f"❌ registry resolve_org_by_slug HTTP {resp.status}: {text[:200]}")
                     return None
     except aiohttp.ClientError as e:
         logging.error(f"❌ registry resolve_org_by_slug network error: {type(e).__name__}: {e}")
@@ -183,4 +154,34 @@ async def resolve_org_by_slug(registry_url: str, registry_key: str, slug: str, *
         return None
     except Exception as e:
         logging.error(f"❌ registry resolve_org_by_slug error: {e}")
+        return None
+
+
+async def push_config(registry_url: str, registry_key: str, guild_id: int, config: dict, *, timeout_total: float = 10) -> dict[str, Any] | None:
+    """POST /api/registry/org/{guild_id}/config — push per-guild config (deep-merge).
+
+    Returns the merged config dict on success, None on failure.
+    """
+    url = registry_url.rstrip('/') + f'/org/{guild_id}/config'
+    headers = {**_build_headers(registry_key), 'Content-Type': 'application/json'}
+    timeout = aiohttp.ClientTimeout(total=timeout_total)
+
+    try:
+        connector = _make_connector()
+        async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
+            async with session.post(url, json=config, headers=headers) as resp:
+                if resp.status == 200:
+                    return await resp.json()
+                else:
+                    text = await resp.text()
+                    logging.error(f"❌ registry push_config HTTP {resp.status}: {text[:200]}")
+                    return None
+    except aiohttp.ClientError as e:
+        logging.error(f"❌ registry push_config network error: {type(e).__name__}: {e}")
+        return None
+    except TimeoutError:
+        logging.error(f"❌ registry push_config timeout")
+        return None
+    except Exception as e:
+        logging.error(f"❌ registry push_config error: {e}")
         return None

@@ -15,7 +15,6 @@ import asyncio
 import api_client
 from guild_routing import routing_manager
 from guild_config import GuildConfig
-import collab_events
 
 bot_instance = None
 # Per-guild event channel cache: {guild_id: {'channels': [...], 'fetched_at': datetime}}
@@ -361,6 +360,11 @@ def _rebuild_event_embed(msg: discord.Message, res: dict, *, trace: str = '') ->
     for f in embed.fields:
         name_lower = f.name.lower()
 
+        # Preserve the cross-org collab info field (managed by collab_events.py).
+        if "evento condiviso" in name_lower:
+            new_fields.append(f)
+            continue
+
         if "partecipano" in name_lower or "forse" in name_lower or "declinano" in name_lower:
             is_squad_section = False
             continue
@@ -554,21 +558,6 @@ class EventView(View):
                 await _apply_event_embed_edit(msg, embed, trace=trace)
             except Exception as e:
                 logging.error(f"Failed to edit event message after signup (message_id={msg.id}): {e}")
-
-            # Cross-org collaboration: refresh the participating-orgs header
-            # above the embed (participant counts may have changed). Best-effort.
-            share_id = res.get('collab_share_id')
-            if share_id and interaction.guild_id:
-                try:
-                    guild_obj = bot_instance.get_guild(interaction.guild_id) if bot_instance else None
-                    if guild_obj is not None:
-                        await collab_events.refresh_header_for(
-                            bot_instance, guild_obj, int(msg.channel.id), int(msg.id), int(share_id),
-                            self_slug=gc.slug,
-                            self_org_name=None,
-                        )
-                except Exception as e:
-                    logging.warning(f"collab header refresh after signup failed (share {share_id}): {e}")
         else:
             if res is None:
                 # Network/timeout error — site unreachable
@@ -727,12 +716,6 @@ def setup(bot):
     if not cleanup_expired_events_task.is_running():
         cleanup_expired_events_task.start()
 
-    # Start the cross-org header sync task (loads persisted header mappings).
-    try:
-        collab_events.setup_collab_header_task(bot)
-    except Exception as e:
-        logging.warning(f"Could not start collab header sync task: {e}")
-
 async def create_scheduled_event(request):
     if not bot_instance:
         return web.json_response({'error': 'Bot not initialized'}, status=500)
@@ -887,20 +870,6 @@ async def create_scheduled_event(request):
             
             message_id = str(msg.id)
             channel_id = str(announce_channel.id)
-
-        # Cross-org collaboration: if this event is shared, send/refresh the
-        # participating-orgs header message above the embed. Best-effort —
-        # never blocks the publish response.
-        collab_share_id = data.get('collab_share_id')
-        if collab_share_id and message_id and channel_id:
-            try:
-                await collab_events.refresh_header_for(
-                    bot_instance, guild, int(channel_id), int(message_id), int(collab_share_id),
-                    self_slug=gc.slug,
-                    self_org_name=None,
-                )
-            except Exception as e:
-                logging.warning(f"[{gc.slug}] collab header send failed (share {collab_share_id}): {e}")
 
         return web.json_response({
             'success': True, 
@@ -1179,19 +1148,6 @@ async def refresh_event(request):
 
         success, msg = await update_event_message_internal(guild, data)
         if success:
-            # Cross-org collaboration: refresh the participating-orgs header
-            # above the embed (participant counts may have changed). Best-effort.
-            share_id = data.get('collab_share_id')
-            if share_id and data.get('message_id') and data.get('channel_id'):
-                try:
-                    await collab_events.refresh_header_for(
-                        bot_instance, guild,
-                        int(data['channel_id']), int(data['message_id']), int(share_id),
-                        self_slug=gc.slug,
-                        self_org_name=None,
-                    )
-                except Exception as e:
-                    logging.warning(f"[{gc.slug}] collab header refresh failed (share {share_id}): {e}")
             return web.json_response({'success': True})
         else:
             return web.json_response({'error': msg}, status=404)
@@ -1233,15 +1189,7 @@ async def delete_event(request):
                 pass # Already deleted
             except Exception as e:
                 print(f"Error deleting message: {e}")
-
-            # Cross-org: remove the participating-orgs header message too.
-            try:
-                await collab_events.remove_header_for(
-                    bot_instance, guild, int(discord_channel_id), int(discord_message_id),
-                )
-            except Exception as e:
-                logging.warning(f"[{gc.slug}] collab header removal failed: {e}")
-
+            
         return web.json_response({'success': True})
     except Exception as e:
         traceback.print_exc()

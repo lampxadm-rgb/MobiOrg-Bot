@@ -62,6 +62,7 @@ setup_logging()
 
 # Import multi-tenant modules
 import events
+import collab_events
 import test
 import presences
 from guild_routing import routing_manager
@@ -610,6 +611,12 @@ async def on_ready():
         except Exception as e:
             logging.error(f"Errore setup eventi: {e}")
 
+        # 3b. Start collab event field sync task (prod only: needs registry)
+        try:
+            collab_events.setup_collab_field_task(client)
+        except Exception as e:
+            logging.error(f"Errore setup collab field task: {e}")
+
         # 4. Start presence monitoring
         try:
             presence_monitor.start()
@@ -947,6 +954,7 @@ if __name__ == "__main__":
         logging.info("Stopping background loops...")
         try:
             events.cleanup_expired_events_task.stop()
+            collab_events.stop_collab_field_task()
             if presence_monitor:
                 presence_monitor.presence_task.stop()
         except Exception as e:
