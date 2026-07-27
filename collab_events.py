@@ -299,29 +299,28 @@ async def update_collab_field(
     for name, value, inline in new_fields:
         embed.add_field(name=name, value=value, inline=inline)
 
-    # Apply the edit, taking care to avoid the duplicate-image bug.
-    #
-    # The event embed image can reference its image in two ways:
-    #   1. `attachment://<filename>` — requires the attachment to be present
-    #      on the message to resolve.
-    #   2. A CDN URL (`https://cdn.discordapp.com/attachments/...`) — the
-    #      image renders from the URL alone.
-    #
-    # CRITICAL: we must NOT pass `attachments=` with existing Attachment
-    # objects.  In discord.py 2.5, passing Attachment objects via
-    # `attachments=` triggers "Object of type AttachmentFlags is not JSON
-    # serializable" (the Attachment.flags attribute is not serializable),
-    # so the edit fails entirely and the field never updates.  Passing
-    # `attachments=[]` to strip leftover attachments hits the same
-    # serialization path and also fails.
-    #
-    # The fix: never pass `attachments=` at all.  A plain `message.edit(
-    # embed=...)` preserves existing attachments in place (no re-upload,
-    # no re-attach), so Discord does not render the image twice — the
-    # duplicate only happens when attachments are explicitly re-supplied
-    # to the edit call.  The embed image continues to render via its CDN
-    # URL or its `attachment://` reference (the attachment stays on the
-    # message either way).
+    # Avoid the duplicate-image bug.  When the embed image references an
+    # attachment via a CDN URL (https://cdn.discordapp.com/attachments/...)
+    # AND the attachment is still on the message, Discord renders the image
+    # twice: once as a loose attachment above the embed, once as the embed
+    # image.  Converting the URL to the `attachment://<filename>` form (the
+    # same trick used by events._rebuild_event_embed) tells Discord that the
+    # attachment IS the embed image, so it is not shown separately.
+    import events as _events_mod
+    image_filename = _events_mod._find_image_attachment_filename(message, embed)
+    if image_filename:
+        embed.set_image(url=f"attachment://{image_filename}")
+        # Never use a thumbnail alongside the image — that also triggers
+        # duplicate rendering in some Discord clients.
+        embed.set_thumbnail(url=None)
+
+    # Apply the edit.  We must NOT pass `attachments=` with existing
+    # Attachment objects: in discord.py 2.5 that triggers
+    # "Object of type AttachmentFlags is not JSON serializable" and the edit
+    # fails entirely.  A plain `message.edit(embed=...)` preserves existing
+    # attachments in place; combined with the `attachment://` image URL
+    # above, Discord keeps using the attachment as the embed image without
+    # showing it as a separate file.
     try:
         await _events._safe_message_edit(
             message, embed=embed,
