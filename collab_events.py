@@ -299,22 +299,35 @@ async def update_collab_field(
     for name, value, inline in new_fields:
         embed.add_field(name=name, value=value, inline=inline)
 
-    # Apply the edit, preserving attachments.
-    attachments_to_keep = list(getattr(message, 'attachments', []) or [])
+    # Apply the edit, taking care to avoid the duplicate-image bug.
+    #
+    # The event embed image can reference its image in two ways:
+    #   1. `attachment://<filename>` — requires the attachment to be present
+    #      on the message to resolve.
+    #   2. A CDN URL (`https://cdn.discordapp.com/attachments/...`) — the
+    #      image renders from the URL alone.
+    #
+    # CRITICAL: we must NOT pass `attachments=` with existing Attachment
+    # objects.  In discord.py 2.5, passing Attachment objects via
+    # `attachments=` triggers "Object of type AttachmentFlags is not JSON
+    # serializable" (the Attachment.flags attribute is not serializable),
+    # so the edit fails entirely and the field never updates.  Passing
+    # `attachments=[]` to strip leftover attachments hits the same
+    # serialization path and also fails.
+    #
+    # The fix: never pass `attachments=` at all.  A plain `message.edit(
+    # embed=...)` preserves existing attachments in place (no re-upload,
+    # no re-attach), so Discord does not render the image twice — the
+    # duplicate only happens when attachments are explicitly re-supplied
+    # to the edit call.  The embed image continues to render via its CDN
+    # URL or its `attachment://` reference (the attachment stays on the
+    # message either way).
     try:
-        if attachments_to_keep:
-            await _events._safe_message_edit(
-                message, embed=embed,
-                allowed_mentions=discord.AllowedMentions.none(),
-                attachments=attachments_to_keep,
-                _trace=f"collab_field:{message.channel.id}:{message.id}",
-            )
-        else:
-            await _events._safe_message_edit(
-                message, embed=embed,
-                allowed_mentions=discord.AllowedMentions.none(),
-                _trace=f"collab_field:{message.channel.id}:{message.id}",
-            )
+        await _events._safe_message_edit(
+            message, embed=embed,
+            allowed_mentions=discord.AllowedMentions.none(),
+            _trace=f"collab_field:{message.channel.id}:{message.id}",
+        )
         return True
     except Exception as e:
         _log.warning(f"Failed to edit collab field for message {message.id}: {e}")
