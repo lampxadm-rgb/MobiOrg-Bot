@@ -101,7 +101,10 @@ async def _resolve_self_org_id(slug: str) -> int | None:
         return _org_id_cache[slug]
     result = await registry_client.resolve_org_by_slug(_REGISTRY_URL, _REGISTRY_KEY, slug)
     if result is not None and isinstance(result, dict):
-        oid = int(result.get('id') or 0)
+        # The portal endpoint returns {org_id: int} (see
+        # CollabService::resolveOrgBySlug).  Accept both 'org_id' and 'id'
+        # for forward-compat.
+        oid = int(result.get('org_id') or result.get('id') or 0)
         if oid:
             _org_id_cache[slug] = oid
             return oid
@@ -440,7 +443,12 @@ async def discover_and_sync(bot: discord.Client) -> None:
 
 @tasks.loop(minutes=2)
 async def sync_collab_event_fields() -> None:
-    """Periodically discover shared events and refresh collab fields."""
+    """Periodically discover shared events and refresh collab fields.
+
+    Runs whenever REGISTRY_URL/REGISTRY_API_KEY are set, regardless of
+    APP_ENV — in APP_ENV=development the routing fetch is disabled but
+    this collab pull remains active (REGISTRY_URL serves collab only in dev).
+    """
     if _bot_ref is None:
         return
     if not _REGISTRY_URL or not _REGISTRY_KEY:

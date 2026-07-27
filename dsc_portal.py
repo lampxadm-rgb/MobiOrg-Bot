@@ -86,7 +86,8 @@ APP_ENV = os.getenv('APP_ENV', 'production')
 # Portal→Bot auth (for /portal/* endpoints)
 PORTAL_BOT_SECRET = os.getenv('PORTAL_BOT_SECRET', '')
 
-# Dev fallback: legacy single-org env vars (used only when REGISTRY_URL is not set)
+# Dev fallback: legacy single-org env vars (used only when routing is disabled —
+# i.e. APP_ENV=development, or REGISTRY_URL not set)
 _LEGACY_PORTAL_HOST = os.getenv('PORTAL_HOST', '127.0.0.1')
 try:
     _LEGACY_PORTAL_PORT = int(os.getenv('PORTAL_PORT', '81'))
@@ -94,6 +95,30 @@ except (TypeError, ValueError):
     _LEGACY_PORTAL_PORT = 81
 _LEGACY_REGISTER_SECRET = os.getenv('REGISTER_SECRET', '')
 _LEGACY_ORG_TAG = os.getenv('ORG_TAG', 'DSC')
+
+# Dev single-guild identity: the portal registration slug of the dev org
+# (e.g. bdp = orgs.id=11). Used ONLY for the collab self-filter
+# (resolve_org_by_slug in collab_events.py) so the dev org is excluded
+# from the participant list of its own shared events. NB: this is DISTINCT
+# from ORG_SLUG (Star Citizen identity, e.g. 'porci' in html/.env) —
+# DEV_ORG_SLUG matches the org row registered in the portal.
+# Same var name as html/.env for consistency.
+_DEV_ORG_SLUG = os.getenv('DEV_ORG_SLUG', '').strip()
+
+
+def routing_enabled() -> bool:
+    """Whether multi-tenant routing (fetch + periodic refresh of the portal
+    routing table) is active.
+
+    Gate: APP_ENV == 'production' (case-insensitive). In APP_ENV=development
+    the bot runs in legacy single-guild mode: it never fetches the routing
+    table nor starts the routing refresh task, even if REGISTRY_URL is set.
+    This lets the dev bot keep REGISTRY_URL/REGISTRY_API_KEY for the collab
+    (event sharing) pull without entering multi-tenant mode (which would
+    try to configure every org guild and produce errors on guilds the dev
+    bot doesn't manage).
+    """
+    return APP_ENV.strip().lower() == 'production'
 
 # Routing refresh interval (seconds)
 ROUTING_REFRESH_INTERVAL = int(os.getenv('ROUTING_REFRESH_INTERVAL', '300'))  # 5 min default
@@ -123,7 +148,15 @@ def get_guild_config(guild_id: int) -> GuildConfig | None:
 # ── Routing table management ───────────────────────────────────────────
 
 async def refresh_routing():
-    """Refresh the routing table from the portal registry."""
+    """Refresh the routing table from the portal registry.
+
+    Disabled in APP_ENV=development (legacy single-guild mode). Only called
+    in production via the routing refresh task or on reconnect; guarded
+    here as a defense-in-depth in case it's invoked manually in dev.
+    """
+    if not routing_enabled():
+        logging.info("ℹ️ routing disabled (APP_ENV=development) — legacy single-org mode")
+        return
     if REGISTRY_URL and REGISTRY_API_KEY:
         await routing_manager.refresh(REGISTRY_URL, REGISTRY_API_KEY)
     else:
@@ -155,11 +188,12 @@ async def routing_refresh_task():
 async def init_routing_table():
     """Initialize the routing table at startup.
 
-    Production: fetch from registry API.
-    Dev fallback: if REGISTRY_URL not set, build a single-entry table from legacy env vars
-    by fetching /api/bot/config from the legacy portal.
+    Production: fetch from registry API (APP_ENV=production).
+    Dev fallback: if routing is disabled (APP_ENV=development) or REGISTRY_URL
+    is not set, build a single-entry table from legacy env vars by fetching
+    /api/bot/config from the legacy portal.
     """
-    if REGISTRY_URL and REGISTRY_API_KEY:
+    if routing_enabled() and REGISTRY_URL and REGISTRY_API_KEY:
         logging.info(f"↻ Fetching routing table from registry: {REGISTRY_URL}")
         count = await routing_manager.refresh(REGISTRY_URL, REGISTRY_API_KEY)
         if count == 0:
@@ -167,7 +201,11 @@ async def init_routing_table():
         return count
     else:
         # Dev fallback: build a single-entry routing table from legacy env vars
-        logging.warning("⚠️ REGISTRY_URL not set — using legacy single-org mode (dev fallback)")
+        if routing_enabled():
+            logging.warning("⚠️ REGISTRY_URL not set — using legacy single-org mode (dev fallback)")
+        else:
+            logging.warning("⚠️ APP_ENV=development — using legacy single-org mode (dev fallback)")
+            logging.warning("   REGISTRY_URL (if set) is used for collab event sharing only, not routing")
         logging.warning(f"   Legacy portal: {_LEGACY_PORTAL_HOST}:{_LEGACY_PORTAL_PORT}")
 
         # Fetch config from the legacy portal to build a GuildConfig
@@ -198,9 +236,13 @@ async def init_routing_table():
         if client.guilds:
             guild_id = client.guilds[0].id
 
+        # DEV_ORG_SLUG is the portal registration slug (e.g. bdp = orgs.id=11),
+        # used by collab_events._resolve_self_org_id() to filter self out of
+        # shared-event participant lists. Falls back to 'dev' when unset.
+        dev_slug = _DEV_ORG_SLUG or 'dev'
         gc = GuildConfig(
             guild_id=guild_id,
-            slug='dev',
+            slug=dev_slug,
             site_url=site_url,
             bot_secret=_LEGACY_REGISTER_SECRET,
             internal_host=None,  # Dev: no IP validation
@@ -210,7 +252,7 @@ async def init_routing_table():
         if gc.bot_secret:
             routing_manager._secret_index[gc.bot_secret] = gc
 
-        logging.info(f"✅ Dev fallback: single guild configured (guild_id={guild_id})")
+        logging.info(f"✅ Dev fallback: single guild configured (guild_id={guild_id}, slug={dev_slug})")
         return 1
 
 
@@ -631,9 +673,14 @@ async def on_ready():
             logging.error(f'⚠️ Errore avvio webserver: {e}. Il bot continuerà senza webserver.')
 
         # 6. Start routing refresh background task
-        if REGISTRY_URL and REGISTRY_API_KEY:
+        # Disabled in APP_ENV=development (legacy single-guild mode): the
+        # routing table is built once from legacy env vars and never refreshed,
+        # so the dev bot won't attempt to configure other orgs' guilds.
+        if routing_enabled() and REGISTRY_URL and REGISTRY_API_KEY:
             client.loop.create_task(routing_refresh_task())
             logging.info(f"✅ Routing refresh task started (every {ROUTING_REFRESH_INTERVAL}s)")
+        elif not routing_enabled():
+            logging.info("ℹ️ Routing refresh task disabled (APP_ENV=development)")
 
         _initial_setup_done = True
         logging.info("🚀 Setup iniziale completato")

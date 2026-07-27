@@ -13,3 +13,4 @@ venv/
 # Logs and OS files
 *.log
 .DS_Store
+data/
