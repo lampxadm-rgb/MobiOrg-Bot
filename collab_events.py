@@ -148,6 +148,8 @@ async def fetch_collab_info(gc, message_id: int) -> dict[str, Any] | None:
 
     # Step 2: if registry is configured, fetch the authoritative detail.
     participants = container_participants
+    starcomms_available = False
+    starcomms_host_org_name = None
     if _REGISTRY_URL and _REGISTRY_KEY and share_id:
         detail = await registry_client.fetch_event_share_detail(_REGISTRY_URL, _REGISTRY_KEY, share_id)
         if detail is not None:
@@ -156,6 +158,10 @@ async def fetch_collab_info(gc, message_id: int) -> dict[str, Any] | None:
             from_org_obj = share.get('from_org') or {}
             if from_org_obj.get('name'):
                 from_org_name = from_org_obj['name']
+            # Star Comms relay info from event_data JSONB
+            event_data = share.get('event_data') or {}
+            starcomms_available = bool(event_data.get('starcomms_available'))
+            starcomms_host_org_name = event_data.get('starcomms_host_org_name')
             # Re-filter participants to exclude self org.
             all_participants = detail.get('participants') or []
             self_org_id = await _resolve_self_org_id(gc.slug) if gc.slug else None
@@ -173,6 +179,8 @@ async def fetch_collab_info(gc, message_id: int) -> dict[str, Any] | None:
         'from_org_name': from_org_name,
         'participants': participants,
         'share_id': share_id,
+        'starcomms_available': starcomms_available,
+        'starcomms_host_org_name': starcomms_host_org_name,
     }
 
 
@@ -224,6 +232,14 @@ def build_collab_field_value(info: dict[str, Any]) -> str:
     else:
         lines.append("")
         lines.append("_Nessun'altra organizzazione partecipante al momento._")
+
+    # Star Comms relay info (if available for this shared event)
+    if info.get('starcomms_available'):
+        host_name = info.get('starcomms_host_org_name')
+        if host_name:
+            lines.append(f"🎤 **Star Comms** — host: {_escape_md(host_name)}")
+        else:
+            lines.append("🎤 **Star Comms** — _host da assegnare_")
 
     text = "\n".join(lines)
 
