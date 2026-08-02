@@ -7,6 +7,7 @@ import shutil
 import signal
 
 import discord
+from discord.ext import commands as dpy_commands
 from dotenv import load_dotenv
 from aiohttp import web
 
@@ -63,7 +64,7 @@ setup_logging()
 # Import multi-tenant modules
 import events
 import collab_events
-import test
+import commands
 import presences
 from guild_routing import routing_manager
 from guild_config import GuildConfig, build_config_from_api_response
@@ -130,7 +131,15 @@ intents.members = True
 intents.message_content = True
 intents.voice_states = True
 
-client = discord.Client(intents=intents)
+# Bot client: commands.Bot (subclass of discord.Client) so it has a
+# CommandTree (client.tree) for /mobiorg slash commands. command_prefix is
+# unused (prefix commands have been removed); help_command=None disables
+# the built-in text help (we provide /mobiorg help).
+client = dpy_commands.Bot(
+    command_prefix='!',
+    intents=intents,
+    help_command=None,
+)
 
 # Inizializza il monitoraggio presenze
 presence_monitor = presences.setup(client)
@@ -227,7 +236,8 @@ async def init_routing_table():
         # from site_url. So we set site_url to the LOCAL endpoint here.
         public_site_url = str(data.get('site_url', '')) if data else ''
         site_url = f"http://{_LEGACY_PORTAL_HOST}:{_LEGACY_PORTAL_PORT}"
-        # Keep public_site_url for DM messages (gc.site_url is used in !registrami DMs)
+        # Keep public_site_url for DM messages (gc.public_site_url is used in
+        # /mobiorg register & resetpassword DMs)
         if public_site_url:
             config['_public_site_url'] = public_site_url
 
@@ -646,6 +656,15 @@ async def on_ready():
             if gc:
                 client.loop.create_task(sync_all_roles(gc, guild))
 
+        # 2b. Register + sync the /mobiorg slash command group (per-guild
+        # sync for instant availability — guild-scoped commands appear
+        # immediately, no 1-hour global cache wait).
+        try:
+            commands.register_setup(client)
+            await commands.sync_commands(client)
+        except Exception as e:
+            logging.error(f"❌ Errore setup slash commands: {e}")
+
         # 3. Setup events (persistent views + cleanup task)
         try:
             events.setup(client)
@@ -703,6 +722,14 @@ async def on_guild_join(guild: discord.Guild):
             if gc:
                 logging.info(f"✅ Guild {guild.id} registered in portal as '{gc.slug}'")
                 await sync_all_roles(gc, guild)
+                # Sync slash commands to the new guild (instant availability)
+                try:
+                    guild_obj = discord.Object(id=gc.guild_id)
+                    client.tree.copy_global_to(guild=guild_obj)
+                    synced = await client.tree.sync(guild=guild_obj)
+                    logging.info(f"[{gc.slug}] Synced {len(synced)} slash command(s) on guild join")
+                except Exception as e:
+                    logging.error(f"[{gc.slug}] Failed to sync slash commands on guild join: {e}")
         else:
             logging.warning(f"⚠️ Guild {guild.id} ({guild.name}) not registered in portal yet")
     else:
@@ -784,189 +811,16 @@ async def on_guild_role_update(before: discord.Role, after: discord.Role):
 
 @client.event
 async def on_message(message: discord.Message):
-    # Ignora messaggi del bot
+    """Message handler.
+
+    All user-facing commands are now slash commands under /mobiorg
+    (see bot/commands.py). This handler intentionally does nothing —
+    it only exists so the bot ignores its own messages cleanly.
+    """
     if message.author.bot:
         return
+    # Prefix commands have been removed. Use /mobiorg slash commands.
 
-    content = (message.content or '').strip()
-
-    # Get per-guild config
-    gc = None
-    if message.guild:
-        gc = get_guild_config(message.guild.id)
-    if gc is None and message.guild is not None:
-        return  # Guild not managed — ignore commands
-
-    # Test & diagnostic commands (per-guild)
-    await test.handle_test_commands(message, client, gc)
-
-    # Comando semplice: !registrami
-    if content.lower().startswith('!registrami') or content.lower().startswith('/registrami'):
-        member = message.author
-        if message.guild is None:
-            try:
-                await message.reply("❌ Questo comando va eseguito all'interno del server, non in DM.")
-            except Exception:
-                pass
-            return
-
-        guild_member = message.guild.get_member(member.id)
-        if guild_member is None:
-            try:
-                guild_member = await message.guild.fetch_member(member.id)
-            except Exception:
-                guild_member = None
-
-        # ID del ruolo di verifica — from per-guild config (no API call needed)
-        VERIF_ROLE_ID = gc.verification_role_id
-
-        roles = []
-        has_verified = False
-        if guild_member:
-            for role in guild_member.roles:
-                if role.name != '@everyone':
-                    roles.append({'id': role.id, 'name': role.name})
-                if VERIF_ROLE_ID and str(role.id) == VERIF_ROLE_ID:
-                    has_verified = True
-
-        is_owner = message.guild.owner_id == member.id
-        is_admin = bool(guild_member and guild_member.guild_permissions.administrator)
-
-        if is_owner:
-            has_verified = True
-            roles.append({'id': 'DISCORD_OWNER', 'name': 'Discord Owner'})
-
-        if not has_verified and not is_owner and not is_admin:
-            try:
-                await message.reply(f"❌ Devi avere il ruolo di verifica per poter richiedere l'iscrizione.")
-            except Exception:
-                pass
-            return
-
-        payload = {
-            'discord_id': member.id,
-            'name': member.name,
-            'display_name': getattr(member, 'display_name', member.name),
-            'nick': guild_member.nick if guild_member else None,
-            'roles': roles,
-        }
-
-        data = await api_client.api_post(
-            gc.portal_host_internal, gc.portal_port_internal, '/api/bot/register',
-            payload=payload, secret=gc.bot_secret, org_tag=gc.org_tag,
-            timeout_total=30, timeout_connect=10, timeout_read=10,
-        )
-
-        if data is None:
-            logging.error(f"[{gc.slug}] Timeout/errore rete durante la registrazione per {member.name}")
-            try:
-                await message.reply("❌ Errore di rete: il sito non è raggiungibile. Riprova tra qualche minuto.")
-            except Exception:
-                pass
-            return
-
-        if data.get('status') == 'ok' and 'http_status' not in data:
-            password = data.get('password')
-
-            try:
-                await message.reply(f"✅ Richiesta di registrazione inviata per {member.mention}. Ti invierò la password in DM.")
-            except Exception as reply_err:
-                logging.error(f"Errore invio risposta canale: {reply_err}")
-
-            if password:
-                try:
-                    dm = await member.create_dm()
-                    await dm.send(f"La tua password temporanea per il sito è: {password}\nConservala e cambiala dopo il primo accesso a {gc.public_site_url}.")
-                except Exception as dm_err:
-                    logging.error(f"Errore invio DM: {dm_err}")
-                    try:
-                        await message.reply(f"⚠️ Non sono riuscito a inviarti la password in DM: {dm_err}")
-                    except Exception:
-                        pass
-        else:
-            try:
-                await message.reply(f"❌ Errore registrazione: {data.get('message', 'Errore sconosciuto')}")
-            except Exception as reply_err:
-                logging.error(f"Errore invio risposta errore: {reply_err}")
-        return
-
-    # Comando: !resetpassword (o /resetpassword)
-    if content.lower().startswith('!resetpassword') or content.lower().startswith('/resetpassword'):
-        member = message.author
-        if message.guild is None:
-            try:
-                await message.reply("❌ Questo comando va eseguito all'interno del server, non in DM.")
-            except Exception:
-                pass
-            return
-
-        guild_member = message.guild.get_member(member.id)
-        if guild_member is None:
-            try:
-                guild_member = await message.guild.fetch_member(member.id)
-            except Exception:
-                guild_member = None
-
-        VERIF_ROLE_ID = gc.verification_role_id
-
-        has_verified = False
-        if guild_member:
-            for role in guild_member.roles:
-                if VERIF_ROLE_ID and str(role.id) == VERIF_ROLE_ID:
-                    has_verified = True
-                    break
-
-        is_owner = message.guild.owner_id == member.id
-        is_admin = bool(guild_member and guild_member.guild_permissions.administrator)
-        if not has_verified and not is_owner and not is_admin:
-            try:
-                await message.reply(f"❌ Devi avere il ruolo di verifica per poter resettare la password.")
-            except Exception:
-                pass
-            return
-
-        payload = {
-            'discord_id': member.id,
-        }
-
-        data = await api_client.api_post(
-            gc.portal_host_internal, gc.portal_port_internal, '/api/bot/reset-password',
-            payload=payload, secret=gc.bot_secret, org_tag=gc.org_tag,
-            timeout_total=30, timeout_connect=10, timeout_read=10,
-        )
-
-        if data is None:
-            logging.error(f"[{gc.slug}] Timeout/errore rete durante il reset password per {member.name}")
-            try:
-                await message.reply("❌ Errore di rete: il sito non è raggiungibile. Riprova tra qualche minuto.")
-            except Exception:
-                pass
-            return
-
-        if data.get('status') == 'ok' and 'http_status' not in data:
-            password = data.get('password', '')
-
-            try:
-                await message.reply(f"✅ Password resettata con successo per {member.mention}. Ti invierò la nuova password in DM.")
-            except Exception as reply_err:
-                logging.error(f"Errore invio risposta canale: {reply_err}")
-
-            if password:
-                try:
-                    dm = await member.create_dm()
-                    await dm.send(f"La tua nuova password temporanea per il sito è: {password}\nConservala e cambiala dopo il primo accesso a {gc.public_site_url}.")
-                except Exception as dm_err:
-                    logging.error(f"Errore invio DM: {dm_err}")
-                    try:
-                        await message.reply(f"⚠️ Non sono riuscito a inviarti la password in DM: {dm_err}")
-                    except Exception:
-                        pass
-        else:
-            try:
-                await message.reply(f"❌ Errore reset password: {data.get('message', 'Errore sconosciuto')}")
-            except Exception as reply_err:
-                logging.error(f"Errore invio risposta errore: {reply_err}")
-        return
 
 
 if __name__ == "__main__":
