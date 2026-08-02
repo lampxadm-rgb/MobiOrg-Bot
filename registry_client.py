@@ -157,6 +157,44 @@ async def resolve_org_by_slug(registry_url: str, registry_key: str, slug: str, *
         return None
 
 
+async def fetch_starcomms_launchers(registry_url: str, registry_key: str, share_id: int, org_id: int, *, timeout_total: float = 10) -> dict[str, Any] | None:
+    """GET /api/registry/collab/events/{share_id}/starcomms-launchers?org_id={org_id}.
+
+    Fetch the Star Comms launcher URLs (one per partner squad net) for the
+    given org on the given event share.  Returns {launchers: [{squad_name,
+    launcher_url, net_name}]} or None on network/timeout error or 404.
+    """
+    url = (
+        registry_url.rstrip('/')
+        + f'/collab/events/{share_id}/starcomms-launchers?org_id={int(org_id)}'
+    )
+    headers = _build_headers(registry_key)
+    timeout = aiohttp.ClientTimeout(total=timeout_total)
+
+    try:
+        connector = _make_connector()
+        async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
+            async with session.get(url, headers=headers) as resp:
+                if resp.status == 200:
+                    return await resp.json()
+                elif resp.status == 404:
+                    logging.warning(f"⚠️ registry fetch_starcomms_launchers: share {share_id} org {org_id} not found")
+                    return None
+                else:
+                    text = await resp.text()
+                    logging.error(f"❌ registry fetch_starcomms_launchers HTTP {resp.status}: {text[:200]}")
+                    return None
+    except aiohttp.ClientError as e:
+        logging.error(f"❌ registry fetch_starcomms_launchers network error: {type(e).__name__}: {e}")
+        return None
+    except TimeoutError:
+        logging.error(f"❌ registry fetch_starcomms_launchers timeout")
+        return None
+    except Exception as e:
+        logging.error(f"❌ registry fetch_starcomms_launchers error: {e}")
+        return None
+
+
 async def push_config(registry_url: str, registry_key: str, guild_id: int, config: dict, *, timeout_total: float = 10) -> dict[str, Any] | None:
     """POST /api/registry/org/{guild_id}/config — push per-guild config (deep-merge).
 

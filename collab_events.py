@@ -150,6 +150,7 @@ async def fetch_collab_info(gc, message_id: int) -> dict[str, Any] | None:
     participants = container_participants
     starcomms_available = False
     starcomms_host_org_name = None
+    starcomms_launchers: list[dict[str, Any]] = []
     if _REGISTRY_URL and _REGISTRY_KEY and share_id:
         detail = await registry_client.fetch_event_share_detail(_REGISTRY_URL, _REGISTRY_KEY, share_id)
         if detail is not None:
@@ -172,6 +173,13 @@ async def fetch_collab_info(gc, message_id: int) -> dict[str, Any] | None:
                 ]
             else:
                 participants = all_participants
+            # Fetch Star Comms launcher URLs for this org (relay nets).
+            if self_org_id is not None and starcomms_available:
+                launchers_resp = await registry_client.fetch_starcomms_launchers(
+                    _REGISTRY_URL, _REGISTRY_KEY, share_id, self_org_id
+                )
+                if launchers_resp is not None:
+                    starcomms_launchers = list(launchers_resp.get('launchers') or [])
         # If registry fetch fails, fall back to container data (already filtered).
 
     return {
@@ -181,6 +189,7 @@ async def fetch_collab_info(gc, message_id: int) -> dict[str, Any] | None:
         'share_id': share_id,
         'starcomms_available': starcomms_available,
         'starcomms_host_org_name': starcomms_host_org_name,
+        'starcomms_launchers': starcomms_launchers,
     }
 
 
@@ -211,15 +220,10 @@ def build_collab_field_value(info: dict[str, Any]) -> str:
 
     lines: list[str] = []
 
-    # Header line
-    if is_shared_copy and from_org_name:
-        lines.append(f"🌍 **Evento condiviso da {_escape_md(from_org_name)}**")
-    else:
-        lines.append("🌍 **Evento condiviso con altre organizzazioni**")
-
+    # The field name is already "🌍 Evento Condiviso" — the value just adds
+    # the direction (shared by / shared with) without repeating the globe.
     # Participant list
     if participants:
-        lines.append("")
         for p in participants:
             org_name = _escape_md((p.get('org') or {}).get('name') or '?')
             count = int(p.get('participant_count') or 0)
@@ -230,7 +234,6 @@ def build_collab_field_value(info: dict[str, Any]) -> str:
                 badges = [f"{_escape_md(v.get('vehicle_name') or '?')} ×{int(v.get('count') or 0)}" for v in vehicle_list]
                 lines.append(f"🚀 {', '.join(badges)}")
     else:
-        lines.append("")
         lines.append("_Nessun'altra organizzazione partecipante al momento._")
 
     # Star Comms relay info (if available for this shared event)
@@ -240,6 +243,13 @@ def build_collab_field_value(info: dict[str, Any]) -> str:
             lines.append(f"🎤 **Star Comms** — host: {_escape_md(host_name)}")
         else:
             lines.append("🎤 **Star Comms** — _host da assegnare_")
+        # Launcher URLs (one per partner squad net / leader net).
+        for lnk in info.get('starcomms_launchers') or []:
+            squad_name = lnk.get('squad_name') or lnk.get('net_name') or 'Star Comms'
+            url = lnk.get('launcher_url') or ''
+            if url:
+                label = 'Capisquadra' if squad_name == '__leaders__' else squad_name
+                lines.append(f"🔗 [Entra: {_escape_md(label)}]({url})")
 
     text = "\n".join(lines)
 
