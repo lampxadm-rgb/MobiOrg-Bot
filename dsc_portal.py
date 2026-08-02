@@ -656,9 +656,9 @@ async def on_ready():
             if gc:
                 client.loop.create_task(sync_all_roles(gc, guild))
 
-        # 2b. Register + sync the /mobiorg slash command group (per-guild
-        # sync for instant availability — guild-scoped commands appear
-        # immediately, no 1-hour global cache wait).
+        # 2b. Register + sync the /mobiorg slash command group (global sync —
+        # commands are identical for all guilds; data isolation is via routing
+        # at execution time. Global commands may take up to 1h to propagate).
         try:
             commands.register_setup(client)
             await commands.sync_commands(client)
@@ -722,14 +722,8 @@ async def on_guild_join(guild: discord.Guild):
             if gc:
                 logging.info(f"✅ Guild {guild.id} registered in portal as '{gc.slug}'")
                 await sync_all_roles(gc, guild)
-                # Sync slash commands to the new guild (instant availability)
-                try:
-                    guild_obj = discord.Object(id=gc.guild_id)
-                    client.tree.copy_global_to(guild=guild_obj)
-                    synced = await client.tree.sync(guild=guild_obj)
-                    logging.info(f"[{gc.slug}] Synced {len(synced)} slash command(s) on guild join")
-                except Exception as e:
-                    logging.error(f"[{gc.slug}] Failed to sync slash commands on guild join: {e}")
+                # No per-guild slash sync needed — commands are global
+                # (synced once in on_ready). New guilds get them automatically.
         else:
             logging.warning(f"⚠️ Guild {guild.id} ({guild.name}) not registered in portal yet")
     else:

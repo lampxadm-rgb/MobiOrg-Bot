@@ -545,33 +545,30 @@ def register_setup(client: discord.Client) -> None:
 
 
 async def sync_commands(client: discord.Client) -> None:
-    """Sync the command tree to every managed guild for instant availability.
+    """Sync the command tree globally (commands are the same for all guilds).
 
-    Uses ``tree.sync(guild=...)`` per guild — guild-scoped commands appear
-    immediately (no 1-hour global cache wait). This is the right choice for
-    a multi-tenant bot where the bot is invited to known guilds.
+    The /mobiorg command group is identical for every guild — only the
+    *execution* is per-guild (the callback resolves the GuildConfig via
+    ``routing_manager.get(interaction.guild_id)`` and calls the correct org
+    container). So the command *registration* is global: a single
+    ``tree.sync()`` (no ``guild=``) pushes it to Discord once, and it's
+    available in every guild the bot is in — including new guilds that join
+    later, with no per-guild sync needed.
 
-    Because the /mobiorg group is registered globally (no ``guild_ids``),
-    we copy it to each guild via ``tree.copy_to(guild=...)`` before syncing
-    so the guild sync actually has commands to push.
+    Data isolation is guaranteed at execution time by the routing table, NOT
+    by the command registration scope. A command run in guild A resolves
+    guild A's GuildConfig and calls guild A's container — it can never reach
+    guild B's data regardless of how the command was registered.
+
+    Downside: global commands can take up to 1 hour to appear in every guild
+    (Discord cache propagation). In practice it's usually faster.
 
     Idempotent (Discord diffs the payload).
     """
-    guilds = list(routing_manager.all_guilds())
-    if not guilds:
-        _log.info("No managed guilds to sync slash commands with")
-        return
-    total = 0
-    for gc in guilds:
-        if not gc.guild_id:
-            continue
-        guild_obj = discord.Object(id=gc.guild_id)
-        try:
-            # Copy global commands into this guild's scope, then sync.
-            client.tree.copy_global_to(guild=guild_obj)
-            synced = await client.tree.sync(guild=guild_obj)
-            total += len(synced)
-            _log.info(f"[{gc.slug}] Synced {len(synced)} slash command(s) to guild {gc.guild_id}")
-        except Exception as e:
-            _log.error(f"[{gc.slug}] Failed to sync slash commands to guild {gc.guild_id}: {e}")
-    _log.info(f"Slash command sync complete — {total} command(s) across {len(guilds)} guild(s)")
+    try:
+        synced = await client.tree.sync()
+        _log.info(f"Global slash command sync — {len(synced)} command(s) pushed")
+        for c in synced:
+            _log.info(f"  - {c.name}")
+    except Exception as e:
+        _log.error(f"Failed to sync slash commands globally: {e}")
