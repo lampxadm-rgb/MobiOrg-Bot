@@ -30,6 +30,7 @@ import asyncio
 import json
 import logging
 import os
+import urllib.parse
 from typing import Any
 
 import discord
@@ -190,6 +191,7 @@ async def fetch_collab_info(gc, message_id: int) -> dict[str, Any] | None:
         'starcomms_available': starcomms_available,
         'starcomms_host_org_name': starcomms_host_org_name,
         'starcomms_launchers': starcomms_launchers,
+        'public_site_url': getattr(gc, 'public_site_url', '') or '',
     }
 
 
@@ -243,13 +245,22 @@ def build_collab_field_value(info: dict[str, Any]) -> str:
             lines.append(f"🎤 **Star Comms** — host: {_escape_md(host_name)}")
         else:
             lines.append("🎤 **Star Comms** — _host da assegnare_")
-        # Launcher URLs (one per partner squad net / leader net).
-        for lnk in info.get('starcomms_launchers') or []:
-            squad_name = lnk.get('squad_name') or lnk.get('net_name') or 'Star Comms'
-            url = lnk.get('launcher_url') or ''
+        # Single shard-level launcher URL (all members auto-join their
+        # assigned nets upon connecting to the shard).
+        launchers = info.get('starcomms_launchers') or []
+        if launchers:
+            lnk = launchers[0]  # single shard-level link
+            direct = lnk.get('direct_uri') or ''
+            web_url = lnk.get('launcher_url') or ''
+            base = (info.get('public_site_url') or '').rstrip('/')
+            if direct and base:
+                url = f"{base}/sc-launch?uri={urllib.parse.quote(direct, safe='')}"
+            elif web_url:
+                url = web_url
+            else:
+                url = ''
             if url:
-                label = 'Capisquadra' if squad_name == '__leaders__' else squad_name
-                lines.append(f"🔗 [Entra: {_escape_md(label)}]({url})")
+                lines.append(f"🔗 [Entra su Star Comms]({url})")
 
     text = "\n".join(lines)
 
