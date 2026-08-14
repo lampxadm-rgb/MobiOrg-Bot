@@ -270,6 +270,8 @@ async def register(interaction: discord.Interaction) -> None:
             roles.append({'id': role.id, 'name': role.name})
     if member.id == interaction.guild.owner_id:
         roles.append({'id': 'DISCORD_OWNER', 'name': 'Discord Owner'})
+    if member.guild_permissions.administrator:
+        roles.append({'id': 'DISCORD_ADMIN', 'name': 'Discord Admin'})
 
     payload = {
         'discord_id': member.id,

@@ -300,9 +300,12 @@ async def sync_user_on_site(guild_config: GuildConfig, member: discord.Member):
             continue
         roles.append({'id': role.id, 'name': role.name})
 
-    # Owner Bypass
+    # Owner Bypass — guild owner bypasses verification
     if member.id == member.guild.owner_id:
         roles.append({'id': 'DISCORD_OWNER', 'name': 'Discord Owner'})
+    # Admin Bypass — Discord guild administrators bypass verification
+    if member.guild_permissions.administrator:
+        roles.append({'id': 'DISCORD_ADMIN', 'name': 'Discord Admin'})
 
     payload = {
         'discord_id': member.id,
