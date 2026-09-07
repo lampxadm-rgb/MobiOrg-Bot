@@ -179,17 +179,20 @@ async def routing_refresh_task():
         await asyncio.sleep(ROUTING_REFRESH_INTERVAL)
         try:
             await refresh_routing()
-            # After a successful refresh, retry role sync for guilds that
-            # haven't been synced yet (e.g. their container was down at startup).
-            unsynced = routing_manager.get_unsynced_guilds()
-            if unsynced:
-                logging.info(f"🔄 {len(unsynced)} unsynced guild(s) detected — retrying role sync...")
-                for gc in unsynced:
-                    guild = client.get_guild(gc.guild_id)
-                    if guild is not None:
-                        client.loop.create_task(sync_all_roles(gc, guild))
-                    else:
-                        logging.warning(f"⚠️ Cannot sync guild {gc.guild_id} — guild not found in Discord client")
+            # Re-sync roles for ALL managed guilds, not just unsynced ones.
+            # The payload is always the FULL current guild role list and the
+            # site now reconciles the whole role_configurations table on every
+            # sync (upsert + prune of roles deleted on Discord). This periodic
+            # pass makes the system self-healing: roles deleted while the bot
+            # was offline (missed on_guild_role_delete events) are pruned
+            # within ROUTING_REFRESH_INTERVAL (5 min) without a bot restart.
+            # Guilds still unsynced (container down at startup) are naturally
+            # included in this loop.
+            for guild in client.guilds:
+                gc = routing_manager.get(guild.id)
+                if gc is None:
+                    continue
+                client.loop.create_task(sync_all_roles(gc, guild))
         except Exception as e:
             logging.error(f"Error in routing refresh task: {e}")
 
@@ -361,7 +364,9 @@ async def sync_all_roles(guild_config: GuildConfig, guild: discord.Guild):
         logging.warning(f"⚠️ [{guild_config.slug}] Errore sincronizzazione ruoli {guild.name}: HTTP {data.get('http_status')}")
         routing_manager.mark_sync_failed(guild_config.guild_id)
         return False
-    logging.info(f"✅ [{guild_config.slug}] Ruoli sincronizzati per {guild.name}: {data.get('message', '')}")
+    pruned = data.get('pruned', 0)
+    logging.info(f"✅ [{guild_config.slug}] Ruoli sincronizzati per {guild.name}: {data.get('count', '?')}"
+                 + (f" (rimossi {pruned} non più esistenti)" if pruned else ""))
     routing_manager.mark_synced(guild_config.guild_id)
     return True
 
@@ -710,6 +715,15 @@ async def on_ready():
         logging.info("🔄 Reconnected. Refreshing routing table...")
         try:
             await refresh_routing()
+            # Re-sync roles for all managed guilds after reconnect: any
+            # on_guild_role_create/delete/update events missed while the
+            # connection was down are reconciled immediately (the site
+            # prunes roles deleted on Discord on every full sync).
+            for guild in client.guilds:
+                gc = routing_manager.get(guild.id)
+                if gc is None:
+                    continue
+                client.loop.create_task(sync_all_roles(gc, guild))
         except Exception as e:
             logging.error(f"Error refreshing routing on reconnect: {e}")
 
