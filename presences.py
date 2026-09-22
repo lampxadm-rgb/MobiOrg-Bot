@@ -81,7 +81,20 @@ class PresenceMonitor:
                 event_id = event['id']
                 participants = event.get('participants', [])
 
-                if not sc_presence and participants:
+                # Per-event presence source (2026-09-13): the site computes
+                # 'starcomms_presence' per event — false when the event's Star
+                # Comms toggle is off (use_starcomms=0) or when the event has
+                # no squad nets (net creation failed / no squads), in which
+                # case the site cron cannot track it and THIS bot must monitor
+                # Discord voice channels for that event. An ABSENT key means
+                # an older container: default to the org-level decision
+                # (backward compat — never double-count).
+                if 'starcomms_presence' in event:
+                    event_sc = sc_presence and bool(event['starcomms_presence'])
+                else:
+                    event_sc = sc_presence
+
+                if not event_sc and participants:
                     present_users = []
 
                     # Check voice states in this guild only
